@@ -368,7 +368,7 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
     reportingDate: string;
     syncStatus: string;
     verificationStatus: string;
-    displayStatus: 'VERIFIED' | 'UNVERIFIED' | 'MISMATCH' | 'FAILED' | 'MISSING' | 'IN_PROGRESS' | 'STALE';
+    displayStatus: 'VERIFIED' | 'UNVERIFIED' | 'MISMATCH' | 'FAILED' | 'REFRESH_FAILED' | 'MISSING' | 'IN_PROGRESS' | 'STALE';
     lastSyncAt: string | null;
     lastVerifiedAt: string | null;
     latestJobId: string | null;
@@ -387,6 +387,8 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
     isEmptyDay: boolean;
     isFuture: boolean;
     isBeforeStart: boolean;
+    hasHistoricalData?: boolean;
+    latestRefreshFailed?: boolean;
   }
   interface DataHealthData {
     success: boolean;
@@ -404,6 +406,7 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
       unverified: number;
       mismatch: number;
       failed: number;
+      refreshFailed: number;
       missing: number;
       inProgress: number;
       stale: number;
@@ -1987,7 +1990,7 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
         {healthData && (
           <div className="space-y-6">
             {/* KPI Summary Cards */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5 text-center">
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5 text-center">
               <div className="p-2.5 bg-slate-950/60 border border-slate-800 rounded-xl">
                 <span className="text-4xs text-slate-400 uppercase font-bold block mb-1">Tổng Ngày</span>
                 <span className="text-sm font-extrabold text-slate-100 font-mono">{healthData.summary.totalExpected}</span>
@@ -2011,6 +2014,10 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
               <div className="p-2.5 bg-rose-950/20 border border-rose-500/30 rounded-xl">
                 <span className="text-4xs text-rose-400 uppercase font-bold block mb-1">Đồng Bộ Lỗi</span>
                 <span className="text-sm font-extrabold text-rose-300 font-mono">{healthData.summary.failed}</span>
+              </div>
+              <div className="p-2.5 bg-red-950/30 border border-red-500/40 rounded-xl">
+                <span className="text-4xs text-red-400 uppercase font-bold block mb-1">Làm Mới Lỗi</span>
+                <span className="text-sm font-extrabold text-red-300 font-mono">{healthData.summary.refreshFailed}</span>
               </div>
               <div className="p-2.5 bg-orange-950/20 border border-orange-500/30 rounded-xl">
                 <span className="text-4xs text-orange-400 uppercase font-bold block mb-1">Cũ Cần Refresh</span>
@@ -2040,6 +2047,7 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
                       UNVERIFIED: 'bg-slate-950/60 border-slate-700/60 text-slate-300 hover:border-slate-500',
                       MISMATCH: 'bg-rose-950/30 border-rose-500/50 text-rose-300 hover:border-rose-400',
                       FAILED: 'bg-rose-950/40 border-rose-600/60 text-rose-300 hover:border-rose-400',
+                      REFRESH_FAILED: 'bg-red-950/40 border-red-500/60 text-red-300 hover:border-red-400',
                       MISSING: 'bg-amber-950/30 border-amber-500/50 text-amber-300 hover:border-amber-400',
                       IN_PROGRESS: 'bg-purple-950/30 border-purple-500/50 text-purple-300 animate-pulse',
                       STALE: 'bg-orange-950/30 border-orange-500/50 text-orange-300 hover:border-orange-400',
@@ -2057,7 +2065,7 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
                         <div className="flex items-center justify-between w-full">
                           <span className="text-xs font-black font-mono">{dayNum}</span>
                           <span className="text-5xs font-bold uppercase tracking-tight">
-                            {d.displayStatus === 'VERIFIED' ? '✓' : d.displayStatus === 'MISMATCH' ? '≠' : d.displayStatus === 'MISSING' ? '✕' : ''}
+                            {d.displayStatus === 'VERIFIED' ? '✓' : d.displayStatus === 'REFRESH_FAILED' ? '⚠' : d.displayStatus === 'MISMATCH' ? '≠' : d.displayStatus === 'MISSING' ? '✕' : ''}
                           </span>
                         </div>
                         <div className="text-right">
@@ -2085,6 +2093,10 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
                     <span>Lệch Số Liệu (MISMATCH)</span>
                   </span>
                   <span className="flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded bg-red-500/40 border border-red-500" />
+                    <span>Làm Mới Lỗi (REFRESH_FAILED)</span>
+                  </span>
+                  <span className="flex items-center gap-1.5">
                     <span className="w-2.5 h-2.5 rounded bg-amber-500/40 border border-amber-500" />
                     <span>Khuyết Thiếu (MISSING)</span>
                   </span>
@@ -2095,7 +2107,7 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
                 </div>
               </div>
 
-              {/* Right: Selected Date Detail Card (5 cols) */}
+              {/* Right: Selected Date Detail Card (4 cols) */}
               <div className="lg:col-span-4 bg-slate-950/70 border border-slate-800 rounded-2xl p-4.5 space-y-4">
                 {selectedHealthDate ? (
                   <>
@@ -2110,6 +2122,8 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
                             ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
                             : selectedHealthDate.displayStatus === 'MISMATCH'
                             ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                            : selectedHealthDate.displayStatus === 'REFRESH_FAILED'
+                            ? 'bg-red-500/20 text-red-300 border border-red-500/30'
                             : selectedHealthDate.displayStatus === 'MISSING'
                             ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
                             : selectedHealthDate.displayStatus === 'STALE'
@@ -2120,6 +2134,18 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
                         {selectedHealthDate.displayStatus}
                       </span>
                     </div>
+
+                    {/* Refresh Failed Alert Banner */}
+                    {selectedHealthDate.displayStatus === 'REFRESH_FAILED' && (
+                      <div className="p-3 bg-red-950/40 border border-red-500/40 rounded-xl space-y-1 text-3xs text-red-200">
+                        <span className="font-bold block text-4xs uppercase text-red-400 flex items-center gap-1">
+                          <AlertCircle className="w-3.5 h-3.5" /> Lần làm mới dữ liệu gần nhất đã thất bại
+                        </span>
+                        <p className="text-4xs leading-relaxed opacity-90">
+                          Dữ liệu lịch sử đã lưu trước đó vẫn được bảo toàn để phục vụ báo cáo ({formatVNDFull(selectedHealthDate.spend)}, {selectedHealthDate.insightsCount} bản ghi), nhưng hệ thống chưa thể cập nhật dữ liệu mới nhất từ Meta API.
+                        </p>
+                      </div>
+                    )}
 
                     {/* Status Info */}
                     <div className="space-y-2 text-3xs">

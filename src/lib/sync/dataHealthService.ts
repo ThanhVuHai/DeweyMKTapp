@@ -2,7 +2,14 @@ import { prisma } from '@/lib/db';
 import { normalizeAdAccountId } from '@/lib/meta';
 import { splitDateRangeToDays, normalizeSyncDate, SYNC_JOB_LEASE_MS } from '@/lib/sync/metaSyncEngine';
 
-export type SyncHealthStatus = 'SUCCESS' | 'FAILED' | 'PENDING' | 'RUNNING' | 'UNPROCESSED' | 'NONE';
+export type SyncHealthStatus =
+  | 'SUCCESS'
+  | 'FAILED'
+  | 'PENDING'
+  | 'RUNNING'
+  | 'UNPROCESSED'
+  | 'INCOMPLETE'
+  | 'NONE';
 
 export type VerificationHealthStatus =
   | 'MATCH'
@@ -16,6 +23,7 @@ export type DisplayHealthStatus =
   | 'UNVERIFIED'
   | 'MISMATCH'
   | 'FAILED'
+  | 'REFRESH_FAILED'
   | 'MISSING'
   | 'IN_PROGRESS'
   | 'STALE';
@@ -44,6 +52,8 @@ export interface DateHealthItem {
   isEmptyDay: boolean;
   isFuture: boolean;
   isBeforeStart: boolean;
+  hasHistoricalData: boolean;
+  latestRefreshFailed: boolean;
 }
 
 export interface DataHealthSummary {
@@ -52,6 +62,7 @@ export interface DataHealthSummary {
   unverified: number;
   mismatch: number;
   failed: number;
+  refreshFailed: number;
   missing: number;
   inProgress: number;
   stale: number;
@@ -247,6 +258,35 @@ export class DataHealthService {
       activeRunningJobId = null;
     }
 
+    // 4b. Query SyncLog for DailyChunkCompleted events for completion evidence fallback
+    const completionLogsMap = new Map<string, { recordCount?: number; spend?: number }>();
+    try {
+      const logs = await prisma.syncLog.findMany({
+        where: {
+          adAccountId: normalizedAccountId,
+          module: 'SYNC_ENGINE',
+          eventType: 'DailyChunkCompleted',
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 200,
+      });
+      for (const log of logs) {
+        if (log.sanitizedMeta && typeof log.sanitizedMeta === 'object') {
+          const meta = log.sanitizedMeta as Record<string, unknown>;
+          if (typeof meta.reportingDate === 'string' && requestedDates.includes(meta.reportingDate)) {
+            if (!completionLogsMap.has(meta.reportingDate)) {
+              completionLogsMap.set(meta.reportingDate, {
+                recordCount: typeof meta.recordCount === 'number' ? meta.recordCount : (log.recordCount || 0),
+                spend: typeof meta.spend === 'number' ? meta.spend : 0,
+              });
+            }
+          }
+        }
+      }
+    } catch {
+      // Safe fallback
+    }
+
     // 5. Evaluate Date-Level Health Status for each requested date
     const dateItems: DateHealthItem[] = [];
 
@@ -255,6 +295,7 @@ export class DataHealthService {
     let unverifiedCount = 0;
     let mismatchCount = 0;
     let failedCount = 0;
+    let refreshFailedCount = 0;
     let missingCount = 0;
     let inProgressCount = 0;
     let staleCount = 0;
@@ -283,16 +324,34 @@ export class DataHealthService {
 
       const isEmptyDay = Boolean(cp?.isEmptyDay || (dSpend === 0 && dImp === 0 && dClk === 0 && dCount === 0 && cp?.status === 'SUCCESS'));
 
+      // Check for reliable completion evidence:
+      // 1. SyncCheckpoint has status === 'SUCCESS'
+      // 2. Or verified historical log exists (DailyChunkCompleted)
+      const hasSuccessfulCheckpoint = cp?.status === 'SUCCESS';
+      const hasHistoricalLogEvidence = Boolean(completionLogsMap.get(curDate));
+      const hasCompletionEvidence = hasSuccessfulCheckpoint || hasHistoricalLogEvidence;
+
+      // Existing advertising records presence (historical data preserved)
+      const hasHistoricalData = dCount > 0 || Boolean(cp?.recordCount && cp.recordCount > 0);
+
+      // Latest refresh failed flag: Checkpoint status is FAILED, but historical data or empty day already existed
+      const latestRefreshFailed = Boolean(cp?.status === 'FAILED' && (hasHistoricalData || isEmptyDay));
+
       // Determine Sync Status
       let syncStatus: SyncHealthStatus = 'NONE';
       if (activeRunningJobId) {
         syncStatus = 'RUNNING';
-      } else if (cp) {
-        syncStatus = (['SUCCESS', 'FAILED', 'PENDING', 'RUNNING', 'UNPROCESSED'].includes(cp.status)
-          ? cp.status
-          : 'NONE') as SyncHealthStatus;
-      } else if (dCount > 0) {
+      } else if (cp?.status === 'FAILED') {
+        syncStatus = 'FAILED';
+      } else if (hasSuccessfulCheckpoint) {
         syncStatus = 'SUCCESS';
+      } else if (cp?.status && ['PENDING', 'RUNNING', 'UNPROCESSED'].includes(cp.status)) {
+        syncStatus = cp.status as SyncHealthStatus;
+      } else if (hasHistoricalLogEvidence) {
+        syncStatus = 'SUCCESS';
+      } else if (dCount > 0) {
+        // Records exist WITHOUT reliable completion evidence -> INCOMPLETE (do NOT report complete synchronization)
+        syncStatus = 'INCOMPLETE';
       }
 
       // Determine Verification Status from checkpoint metadata
@@ -311,6 +370,8 @@ export class DataHealthService {
               spendDiff?: number;
               impressionsDiff?: number;
               clicksDiff?: number;
+              metaSpend?: number;
+              neonSpend?: number;
             };
 
             lastVerifiedAt = rec.verifiedAt || null;
@@ -322,19 +383,26 @@ export class DataHealthService {
               };
             }
 
-            // Freshness Invalidation Check (Section 7):
-            // If data synchronization completed AFTER reconciliation verification timestamp
+            // Freshness Invalidation Check:
+            // 1. If data synchronization completed AFTER reconciliation verification timestamp (ZERO tolerance)
             if (cp.completedAt && rec.verifiedAt) {
               const compTime = new Date(cp.completedAt).getTime();
               const verTime = new Date(rec.verifiedAt).getTime();
-              // If synchronized newer by more than 2 seconds
-              if (compTime > verTime + 2000) {
+              if (compTime > verTime) {
                 isStaleVerification = true;
               }
             }
 
+            // 2. If underlying stored spend differs from what was verified in reconciliation
+            if (typeof rec.neonSpend === 'number' && Math.round(rec.neonSpend) !== Math.round(dSpend)) {
+              isStaleVerification = true;
+            }
+
             if (isStaleVerification) {
+              // Invalidate stale verification: do not reuse earlier MATCH/MISMATCH after data changed
               verificationStatus = 'UNVERIFIED';
+            } else if (!hasCompletionEvidence) {
+              verificationStatus = 'INCOMPLETE';
             } else if (rec.status === 'MATCH' || rec.status === 'EMPTY_DAY') {
               verificationStatus = 'MATCH';
             } else if (rec.status === 'MISMATCH') {
@@ -348,6 +416,8 @@ export class DataHealthService {
         } catch {
           // Metadata parse failure
         }
+      } else if (!hasCompletionEvidence && dCount > 0) {
+        verificationStatus = 'INCOMPLETE';
       }
 
       // Determine Display Status (Mutually Exclusive)
@@ -355,8 +425,13 @@ export class DataHealthService {
 
       if (syncStatus === 'RUNNING') {
         displayStatus = 'IN_PROGRESS';
-      } else if (syncStatus === 'FAILED' && dCount === 0 && !isEmptyDay) {
-        displayStatus = 'FAILED';
+      } else if (syncStatus === 'FAILED') {
+        if (latestRefreshFailed) {
+          // Detect failed refresh attempts despite existing historical data
+          displayStatus = 'REFRESH_FAILED';
+        } else {
+          displayStatus = 'FAILED';
+        }
       } else if (!isFuture && !isBeforeStart && dCount === 0 && !isEmptyDay && syncStatus !== 'SUCCESS') {
         displayStatus = 'MISSING';
       } else if (verificationStatus === 'MISMATCH') {
@@ -366,7 +441,7 @@ export class DataHealthService {
       } else if (verificationStatus === 'MATCH') {
         displayStatus = 'VERIFIED';
       } else {
-        // Successfully synchronized (or empty day), but not yet verified
+        // Successfully synchronized (or empty day), or incomplete records, but not verified
         displayStatus = 'UNVERIFIED';
       }
 
@@ -385,6 +460,9 @@ export class DataHealthService {
             break;
           case 'FAILED':
             failedCount += 1;
+            break;
+          case 'REFRESH_FAILED':
+            refreshFailedCount += 1;
             break;
           case 'MISSING':
             missingCount += 1;
@@ -418,6 +496,8 @@ export class DataHealthService {
         isEmptyDay,
         isFuture,
         isBeforeStart,
+        hasHistoricalData,
+        latestRefreshFailed,
       });
     }
 
@@ -437,6 +517,7 @@ export class DataHealthService {
         unverified: unverifiedCount,
         mismatch: mismatchCount,
         failed: failedCount,
+        refreshFailed: refreshFailedCount,
         missing: missingCount,
         inProgress: inProgressCount,
         stale: staleCount,

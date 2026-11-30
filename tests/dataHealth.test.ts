@@ -52,9 +52,22 @@ interface MockSyncJobRecord {
   completedAt?: Date | null;
 }
 
+// In-memory mock store for SyncLog
+interface MockSyncLogRecord {
+  id: string;
+  module: string;
+  eventType: string;
+  adAccountId: string;
+  syncJobId?: string | null;
+  recordCount?: number | null;
+  sanitizedMeta?: unknown;
+  createdAt: Date;
+}
+
 let mockInsightsDb: MockInsightDailyRecord[] = [];
 let mockCheckpointsDb: MockSyncCheckpointRecord[] = [];
 let mockSyncJobsDb: MockSyncJobRecord[] = [];
+let mockSyncLogsDb: MockSyncLogRecord[] = [];
 
 // Setup Prisma Mocks
 (prisma as unknown as { insightsDaily: unknown }).insightsDaily = {
@@ -111,6 +124,25 @@ let mockSyncJobsDb: MockSyncJobRecord[] = [];
         return true;
       }) || null
     );
+  },
+};
+
+(prisma as unknown as { syncLog: unknown }).syncLog = {
+  findMany: async ({
+    where,
+  }: {
+    where?: {
+      adAccountId?: string;
+      module?: string;
+      eventType?: string;
+    };
+  }) => {
+    return mockSyncLogsDb.filter((rec) => {
+      if (where?.adAccountId && rec.adAccountId !== where.adAccountId) return false;
+      if (where?.module && rec.module !== where.module) return false;
+      if (where?.eventType && rec.eventType !== where.eventType) return false;
+      return true;
+    });
   },
 };
 
@@ -693,4 +725,331 @@ test('Task 2.6 (Test I): Strict Ad-Level Aggregation (Level = ad)', async () => 
   assert.strictEqual(item.clicks, 100);
   assert.strictEqual(result.integrity.mixedLevelFiltered, true);
   assert.strictEqual(result.integrity.duplicateCount, 0);
+});
+
+test('Task 2.6 (Test J): Existing Partial Records Without Successful Completion Evidence', async () => {
+  mockInsightsDb = [];
+  mockCheckpointsDb = [];
+  mockSyncJobsDb = [];
+  mockSyncLogsDb = [];
+
+  const targetDate = '2026-10-22';
+
+  // 5 records in InsightsDaily (orphaned / partial run)
+  for (let i = 0; i < 5; i++) {
+    mockInsightsDb.push({
+      id: `ins_partial_${i}`,
+      date: new Date(`${targetDate}T00:00:00.000Z`),
+      adAccountId: ACCOUNT_ID,
+      campaignId: `c_${i}`,
+      campaignName: `Campaign ${i}`,
+      adsetId: `s_${i}`,
+      adsetName: `AdSet ${i}`,
+      adId: `ad_${i}`,
+      adName: `Ad ${i}`,
+      level: 'ad',
+      spend: 1000000,
+      impressions: 10000,
+      clicks: 100,
+    });
+  }
+
+  // NO SyncCheckpoint and NO SyncLog DailyChunkCompleted event exists!
+  const result = await DataHealthService.getDataHealth({
+    adAccountId: ACCOUNT_ID,
+    dateFrom: targetDate,
+    dateTo: targetDate,
+  });
+
+  const item = result.dates[0];
+  // Must NOT report complete synchronization!
+  assert.notStrictEqual(item.syncStatus, 'SUCCESS');
+  assert.strictEqual(item.syncStatus, 'INCOMPLETE');
+  assert.strictEqual(item.verificationStatus, 'INCOMPLETE');
+  assert.strictEqual(item.displayStatus, 'UNVERIFIED');
+  assert.strictEqual(result.summary.unverified, 1);
+  assert.strictEqual(result.summary.verified, 0);
+});
+
+test('Task 2.6 (Test K): Failed Refresh Attempts Despite Existing Historical Data', async () => {
+  mockInsightsDb = [];
+  mockCheckpointsDb = [];
+  mockSyncJobsDb = [];
+  mockSyncLogsDb = [];
+
+  const targetDate = '2026-10-24';
+
+  // 1. Historical advertising data exists in Neon
+  mockInsightsDb.push({
+    id: 'ins_hist',
+    date: new Date(`${targetDate}T00:00:00.000Z`),
+    adAccountId: ACCOUNT_ID,
+    campaignId: 'c1',
+    campaignName: 'C1',
+    adsetId: 's1',
+    adsetName: 'S1',
+    adId: 'a1',
+    adName: 'A1',
+    level: 'ad',
+    spend: 7500000,
+    impressions: 80000,
+    clicks: 1200,
+  });
+
+  // 2. Latest refresh attempt FAILED (e.g. Meta Error 2 after retry exhaustion)
+  mockCheckpointsDb.push({
+    id: `cp_${targetDate}`,
+    adAccountId: ACCOUNT_ID,
+    reportingDate: targetDate,
+    status: 'FAILED',
+    completedAt: new Date('2026-11-20T10:00:00.000Z'), // prior success completedAt preserved
+    recordCount: 1,
+    spend: 7500000,
+    impressions: 80000,
+    clicks: 1200,
+    isEmptyDay: false,
+    lastError: 'Meta API Error 2: Retry exhausted after 5 attempts',
+    retryEligible: true,
+    nextEligibleAt: new Date(Date.now() + 60000),
+    syncJobId: 'job_refresh_failed',
+    metadataJson: JSON.stringify({
+      reconciliation: {
+        status: 'MATCH',
+        verifiedAt: '2026-11-20T10:05:00.000Z',
+        spendDiff: 0,
+        impressionsDiff: 0,
+        clicksDiff: 0,
+        metaSpend: 7500000,
+        neonSpend: 7500000,
+      },
+    }),
+    createdAt: new Date('2026-11-20T10:00:00.000Z'),
+    updatedAt: new Date(),
+  });
+
+  const result = await DataHealthService.getDataHealth({
+    adAccountId: ACCOUNT_ID,
+    dateFrom: targetDate,
+    dateTo: targetDate,
+  });
+
+  const item = result.dates[0];
+  // Must detect failed refresh attempt despite historical data
+  assert.strictEqual(item.displayStatus, 'REFRESH_FAILED');
+  assert.strictEqual(item.syncStatus, 'FAILED');
+  assert.strictEqual(item.latestRefreshFailed, true);
+  assert.strictEqual(item.hasHistoricalData, true);
+  assert.ok(item.lastError?.includes('Retry exhausted'));
+  assert.strictEqual(item.spend, 7500000);
+  assert.strictEqual(result.summary.refreshFailed, 1);
+  assert.strictEqual(result.summary.failed, 0); // Classified as REFRESH_FAILED, not empty failure
+  assert.strictEqual(result.summary.verified, 0); // Not falsely reported healthy!
+});
+
+test('Task 2.6 (Test L): Failed Refresh Followed by Successful Recovery', async () => {
+  mockInsightsDb = [];
+  mockCheckpointsDb = [];
+  mockSyncJobsDb = [];
+  mockSyncLogsDb = [];
+
+  const targetDate = '2026-10-24';
+
+  mockInsightsDb.push({
+    id: 'ins_hist',
+    date: new Date(`${targetDate}T00:00:00.000Z`),
+    adAccountId: ACCOUNT_ID,
+    campaignId: 'c1',
+    campaignName: 'C1',
+    adsetId: 's1',
+    adsetName: 'S1',
+    adId: 'a1',
+    adName: 'A1',
+    level: 'ad',
+    spend: 7500000,
+    impressions: 80000,
+    clicks: 1200,
+  });
+
+  // Successful recovery job replaces checkpoint status with SUCCESS
+  mockCheckpointsDb.push({
+    id: `cp_${targetDate}`,
+    adAccountId: ACCOUNT_ID,
+    reportingDate: targetDate,
+    status: 'SUCCESS',
+    completedAt: new Date('2026-11-28T12:00:00.000Z'),
+    recordCount: 1,
+    spend: 7500000,
+    impressions: 80000,
+    clicks: 1200,
+    isEmptyDay: false,
+    lastError: null,
+    retryEligible: false,
+    nextEligibleAt: null,
+    syncJobId: 'job_recovery_success',
+    metadataJson: JSON.stringify({
+      reconciliation: {
+        status: 'MATCH',
+        verifiedAt: '2026-11-20T10:05:00.000Z', // older than recovery sync!
+        spendDiff: 0,
+        impressionsDiff: 0,
+        clicksDiff: 0,
+        metaSpend: 7500000,
+        neonSpend: 7500000,
+      },
+    }),
+    createdAt: new Date('2026-11-20T10:00:00.000Z'),
+    updatedAt: new Date('2026-11-28T12:00:00.000Z'),
+  });
+
+  const result = await DataHealthService.getDataHealth({
+    adAccountId: ACCOUNT_ID,
+    dateFrom: targetDate,
+    dateTo: targetDate,
+  });
+
+  const item = result.dates[0];
+  assert.strictEqual(item.syncStatus, 'SUCCESS');
+  assert.strictEqual(item.latestRefreshFailed, false);
+  assert.notStrictEqual(item.displayStatus, 'REFRESH_FAILED');
+  assert.strictEqual(item.displayStatus, 'STALE'); // Because recovery completed after older verification!
+  assert.strictEqual(result.summary.refreshFailed, 0);
+  assert.strictEqual(result.summary.stale, 1);
+});
+
+test('Task 2.6 (Test M): Strict Verification Freshness (Zero Tolerance Invalidation)', async () => {
+  mockInsightsDb = [];
+  mockCheckpointsDb = [];
+  mockSyncJobsDb = [];
+  mockSyncLogsDb = [];
+
+  const targetDate = '2026-10-26';
+
+  // Verification at 10:00:00.000Z, new sync completed at 10:00:01.000Z (1 second difference)
+  mockCheckpointsDb.push({
+    id: `cp_${targetDate}`,
+    adAccountId: ACCOUNT_ID,
+    reportingDate: targetDate,
+    status: 'SUCCESS',
+    completedAt: new Date('2026-11-20T10:00:01.000Z'),
+    recordCount: 1,
+    spend: 4000000,
+    impressions: 40000,
+    clicks: 400,
+    isEmptyDay: false,
+    lastError: null,
+    retryEligible: false,
+    nextEligibleAt: null,
+    syncJobId: 'job_freshness',
+    metadataJson: JSON.stringify({
+      reconciliation: {
+        status: 'MATCH',
+        verifiedAt: '2026-11-20T10:00:00.000Z',
+        spendDiff: 0,
+        impressionsDiff: 0,
+        clicksDiff: 0,
+        metaSpend: 4000000,
+        neonSpend: 4000000,
+      },
+    }),
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+
+  mockInsightsDb.push({
+    id: 'ins_fresh',
+    date: new Date(`${targetDate}T00:00:00.000Z`),
+    adAccountId: ACCOUNT_ID,
+    campaignId: 'c1',
+    campaignName: 'C1',
+    adsetId: 's1',
+    adsetName: 'S1',
+    adId: 'a1',
+    adName: 'A1',
+    level: 'ad',
+    spend: 4000000,
+    impressions: 40000,
+    clicks: 400,
+  });
+
+  const result = await DataHealthService.getDataHealth({
+    adAccountId: ACCOUNT_ID,
+    dateFrom: targetDate,
+    dateTo: targetDate,
+  });
+
+  const item = result.dates[0];
+  // Must be STALE, not VERIFIED! (Zero tolerance)
+  assert.strictEqual(item.displayStatus, 'STALE');
+  assert.strictEqual(item.verificationStatus, 'UNVERIFIED');
+  assert.strictEqual(result.summary.stale, 1);
+  assert.strictEqual(result.summary.verified, 0);
+});
+
+test('Task 2.6 (Test N): Historical Failure Superseded by Newer Successful Synchronization', async () => {
+  mockInsightsDb = [];
+  mockCheckpointsDb = [];
+  mockSyncJobsDb = [];
+  mockSyncLogsDb = [];
+
+  const targetDate = '2026-10-28';
+
+  // Current checkpoint is SUCCESS with reconciliation MATCH
+  mockCheckpointsDb.push({
+    id: `cp_${targetDate}`,
+    adAccountId: ACCOUNT_ID,
+    reportingDate: targetDate,
+    status: 'SUCCESS',
+    completedAt: new Date('2026-11-20T10:00:00.000Z'),
+    recordCount: 2,
+    spend: 5000000,
+    impressions: 50000,
+    clicks: 500,
+    isEmptyDay: false,
+    lastError: null,
+    retryEligible: false,
+    nextEligibleAt: null,
+    syncJobId: 'job_new_success',
+    metadataJson: JSON.stringify({
+      reconciliation: {
+        status: 'MATCH',
+        verifiedAt: '2026-11-20T10:05:00.000Z',
+        spendDiff: 0,
+        impressionsDiff: 0,
+        clicksDiff: 0,
+        metaSpend: 5000000,
+        neonSpend: 5000000,
+      },
+    }),
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+
+  mockInsightsDb.push({
+    id: 'ins_new',
+    date: new Date(`${targetDate}T00:00:00.000Z`),
+    adAccountId: ACCOUNT_ID,
+    campaignId: 'c1',
+    campaignName: 'C1',
+    adsetId: 's1',
+    adsetName: 'S1',
+    adId: 'a1',
+    adName: 'A1',
+    level: 'ad',
+    spend: 5000000,
+    impressions: 50000,
+    clicks: 500,
+  });
+
+  const result = await DataHealthService.getDataHealth({
+    adAccountId: ACCOUNT_ID,
+    dateFrom: targetDate,
+    dateTo: targetDate,
+  });
+
+  const item = result.dates[0];
+  assert.strictEqual(item.syncStatus, 'SUCCESS');
+  assert.strictEqual(item.displayStatus, 'VERIFIED');
+  assert.strictEqual(result.summary.failed, 0);
+  assert.strictEqual(result.summary.refreshFailed, 0);
+  assert.strictEqual(result.summary.verified, 1);
 });
