@@ -59,8 +59,8 @@ export default function DashboardPage() {
 
   // Global Filters
   const [selectedAccount, setSelectedAccount] = React.useState('act_2938472948');
-  const [dateFrom, setDateFrom] = React.useState('2026-05-15');
-  const [dateTo, setDateTo] = React.useState('2026-06-14');
+  const [dateFrom, setDateFrom] = React.useState('2026-12-01');
+  const [dateTo, setDateTo] = React.useState('2026-12-04');
   const [campus, setCampus] = React.useState('');
   const [grade, setGrade] = React.useState('');
   const [source] = React.useState('');
@@ -576,6 +576,9 @@ export default function DashboardPage() {
                 onChange={e => setSelectedAccount(e.target.value)}
                 className="bg-transparent border-0 text-slate-200 text-xs font-semibold focus:outline-none cursor-pointer max-w-[200px] truncate"
               >
+                <option value="" className="bg-slate-900 text-slate-200">
+                  Tất cả tài khoản
+                </option>
                 {accountsList.length > 0 ? (
                   accountsList.map(acc => (
                     <option key={acc.accountId} value={acc.accountId} className="bg-slate-900 text-slate-200">

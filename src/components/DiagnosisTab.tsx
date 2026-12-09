@@ -37,14 +37,55 @@ interface SkippedRule {
   reason: string;
 }
 
+interface QlCreationBreakdown {
+  total: number | null;
+  sameMonth: number | null;
+  priorMonths: number | null;
+  unknownCreationMonth: number | null;
+  sameMonthLabel: string;
+  priorMonthsLabel: string;
+  unknownCreationMonthLabel: string;
+}
+
+interface CampusBriefItem {
+  campus: string;
+  campusName: string;
+  spend: number;
+  impressions: number;
+  clicks: number;
+  ctr: number;
+  metaLeads: number;
+  metaCpl: number | null;
+  leads: number | null;
+  crmLeadCount: number;
+  crmCoverage: 'confirmed' | 'partial' | 'unknown';
+  qualifiedLeads: number | null;
+  cohortQualifiedLeads?: number | null;
+  qlBreakdown?: QlCreationBreakdown;
+  kpiTargetQL: number;
+  qlGap: number | null;
+  achievementRate: number | null;
+  leadToQlRate: number | null;
+  leadToQlBasis?: string;
+  cpl: number | null;
+  cpql: number | null;
+  status: 'meeting_kpi' | 'behind_pacing' | 'partial_crm' | 'unknown_crm' | 'zero_ql' | 'no_target';
+  statusLabel: string;
+  nextAction: string;
+  evidenceSummary: string;
+}
+
 interface SegmentBreakdownItem {
   campus: string;
   grade: string;
   source: string;
   spend: number;
-  leads: number;
-  qualifiedLeads: number;
-  leadToQlRate: number;
+  metaLeads?: number;
+  leads: number | null;
+  crmLeadCount?: number;
+  crmCoverage?: 'confirmed' | 'partial' | 'unknown';
+  qualifiedLeads: number | null;
+  leadToQlRate: number | null;
   cpql: number | null;
   status: string;
   kpiTargetQL?: number;
@@ -56,9 +97,10 @@ interface ContentAttributionItem {
   format: string;
   creator: string;
   spend: number;
-  leads: number;
-  qualifiedLeads: number;
-  leadToQlRate: number;
+  metaLeads?: number;
+  leads: number | null;
+  qualifiedLeads: number | null;
+  leadToQlRate: number | null;
   cpl: number | null;
   cpql: number | null;
 }
@@ -66,9 +108,12 @@ interface ContentAttributionItem {
 interface DailyTrendDiagnosis {
   date: string;
   spend: number;
-  leads: number;
-  qualifiedLeads: number;
-  leadToQlRate: number;
+  metaLeads?: number;
+  leads: number | null;
+  qualifiedLeads: number | null;
+  dayStatus?: 'verified_with_ql' | 'verified_zero' | 'missing_day' | 'unverified_crm';
+  dayStatusLabel?: string;
+  leadToQlRate: number | null;
   cpl: number | null;
   cpql: number | null;
 }
@@ -76,14 +121,26 @@ interface DailyTrendDiagnosis {
 interface DiagnosisSummary {
   spend: number;
   impressions: number;
-  leads: number;
+  metaLeads?: number;
+  metaCpl?: number | null;
+  leads: number | null;
+  confirmedCrmLeads?: number;
   cpl: number | null;
-  qualifiedLeads: number;
+  qualifiedLeads: number | null;
+  cohortQualifiedLeads?: number | null;
+  confirmedQualifiedLeads?: number;
+  qlBreakdown?: QlCreationBreakdown;
+  confirmedQlBreakdown?: QlCreationBreakdown;
+  verifiedContributingCampuses?: string[];
+  verifiedCampusBreakdown?: { campus: string; leads: number; qualifiedLeads: number }[];
+  summaryReconciliationNote?: string;
+  crmCoverage?: 'confirmed' | 'partial' | 'unknown';
   kpiTargetQL: number;
   qlForecast: number | null;
   forecastNote?: string;
   cpql: number | null;
-  leadToQlRate: number;
+  leadToQlRate: number | null;
+  leadToQlBasis?: string;
 }
 
 interface DiagnosticsMeta {
@@ -98,11 +155,16 @@ interface DataQuality {
   unmatchedCrmLeads: number;
   unmatchedInsights: number;
   unattributedQualifiedLeads: number;
+  missingQualificationDateCount?: number;
+  unknownCrmCampuses?: string[];
+  partialCrmCampuses?: string[];
+  reachReliabilityNote?: string;
   warnings: string[];
 }
 
 interface DiagnosisData {
   summary: DiagnosisSummary;
+  campusBrief?: CampusBriefItem[];
   diagnostics: DiagnosisAlert[];
   diagnosticsMeta: DiagnosticsMeta;
   segmentBreakdown: SegmentBreakdownItem[];
@@ -222,7 +284,7 @@ export default function DiagnosisTab({ filters, triggerRefresh }: DiagnosisTabPr
 
   if (!data) return null;
 
-  const { summary, segmentBreakdown, contentAttribution, dailyTrends, diagnostics, diagnosticsMeta, dataQuality } = data;
+  const { summary, campusBrief = [], segmentBreakdown, contentAttribution, dailyTrends, diagnostics, diagnosticsMeta, dataQuality } = data;
 
   const cards = [
     {
@@ -233,25 +295,36 @@ export default function DiagnosisTab({ filters, triggerRefresh }: DiagnosisTabPr
       color: 'from-pink-500 to-rose-500',
     },
     {
-      title: 'Tổng Leads',
-      value: `${formatNumber(summary.leads)} Leads`,
-      sub: `CPL: ${formatVNDValue(summary.cpl)}`,
+      title: 'Tổng Leads (CRM)',
+      value: summary.leads !== null
+        ? `${formatNumber(summary.leads)} Leads`
+        : summary.crmCoverage === 'partial'
+          ? `${formatNumber(summary.confirmedCrmLeads)} Leads (Partial)`
+          : 'N/A',
+      sub: `CPL (CRM): ${formatVNDValue(summary.cpl)} · Meta Leads (nền tảng): ${formatNumber(summary.metaLeads)}`,
       icon: Users,
       color: 'from-emerald-500 to-teal-500',
     },
     {
-      title: 'Qualified Leads (QL)',
-      value: `${formatNumber(summary.qualifiedLeads)} / ${formatNumber(summary.kpiTargetQL)} QL`,
-      sub: summary.qlForecast !== null
-        ? `Dự báo cuối tháng: ${formatNumber(summary.qlForecast)} QL`
-        : `Dự báo: N/A (${summary.forecastNote})`,
+      title: 'Tổng QL đạt chuẩn trong kỳ',
+      value: summary.qualifiedLeads !== null
+        ? `${formatNumber(summary.qualifiedLeads)} / ${formatNumber(summary.kpiTargetQL)} QL`
+        : summary.crmCoverage === 'partial'
+          ? `${formatNumber(summary.confirmedQualifiedLeads)} QL (Partial)`
+          : `N/A / ${formatNumber(summary.kpiTargetQL)} QL`,
+      sub: summary.summaryReconciliationNote || (
+        summary.qlForecast !== null
+          ? `Dự báo cuối tháng: ${formatNumber(summary.qlForecast)} QL`
+          : `Dự báo: N/A (${summary.forecastNote})`
+      ),
+      breakdown: summary.qualifiedLeads !== null ? summary.qlBreakdown : summary.confirmedQlBreakdown,
       icon: Target,
       color: 'from-violet-500 to-indigo-500',
     },
     {
       title: 'CPQL Trung Bình',
       value: formatVNDValue(summary.cpql),
-      sub: `Tỷ lệ Lead sang QL: ${formatPercent(summary.leadToQlRate)}`,
+      sub: summary.leadToQlBasis || `Cohort Lead→QL: ${formatPercent(summary.leadToQlRate)}`,
       icon: Award,
       color: 'from-amber-500 to-orange-500',
     }
@@ -272,6 +345,15 @@ export default function DiagnosisTab({ filters, triggerRefresh }: DiagnosisTabPr
                   <span className="text-slate-400 text-xs font-semibold uppercase tracking-wider">{card.title}</span>
                   <div className="text-2xl font-extrabold text-slate-100">{card.value}</div>
                   <span className="text-slate-400 text-xs block font-medium">{card.sub}</span>
+                  {'breakdown' in card && card.breakdown && card.breakdown.total !== null && (
+                    <div className="pt-1.5 space-y-0.5 text-3xs text-slate-300 border-t border-slate-800/70">
+                      <div>• {card.breakdown.sameMonthLabel}: <span className="font-bold text-slate-100">{card.breakdown.sameMonth}</span></div>
+                      <div>• {card.breakdown.priorMonthsLabel}: <span className="font-bold text-slate-100">{card.breakdown.priorMonths}</span></div>
+                      {(card.breakdown.unknownCreationMonth ?? 0) > 0 && (
+                        <div>• {card.breakdown.unknownCreationMonthLabel}: <span className="font-bold text-amber-300">{card.breakdown.unknownCreationMonth}</span></div>
+                      )}
+                    </div>
+                  )}
                 </div>
                 <div className={`p-3 bg-gradient-to-br ${card.color} rounded-xl shadow-lg`}>
                   <Icon className="w-5 h-5 text-white" />
@@ -281,6 +363,121 @@ export default function DiagnosisTab({ filters, triggerRefresh }: DiagnosisTabPr
           );
         })}
       </div>
+
+      {/* 1.5 Morning Decision Brief by Campus (CG, THT, HP, OP) */}
+      {campusBrief.length > 0 && (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="font-extrabold text-lg text-slate-200 uppercase tracking-wider">
+                Morning Decision Brief — Theo Cơ Sở
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Tóm tắt hiệu suất & hành động tiếp theo dựa trên bằng chứng cho CG, THT, HP, OP
+              </p>
+            </div>
+            <span className="text-2xs font-extrabold uppercase bg-indigo-950/60 border border-indigo-500/30 rounded-lg px-2.5 py-1 text-indigo-300">
+              Morning Brief MVP
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            {campusBrief.map((camp) => {
+              const badgeStyle =
+                camp.status === 'meeting_kpi'
+                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                  : camp.status === 'unknown_crm' || camp.status === 'partial_crm'
+                    ? 'bg-slate-700/40 text-slate-300 border-slate-600/60'
+                    : camp.status === 'zero_ql' || camp.status === 'behind_pacing'
+                      ? 'bg-rose-500/15 text-rose-300 border-rose-500/40'
+                      : 'bg-amber-500/15 text-amber-300 border-amber-500/40';
+
+              return (
+                <div
+                  key={camp.campus}
+                  className="bg-slate-900/60 border border-slate-800/80 rounded-2xl p-6 shadow-xl space-y-4 flex flex-col justify-between"
+                >
+                  <div className="space-y-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <span className="text-xs font-extrabold uppercase tracking-wider text-indigo-400">
+                          {camp.campus}
+                        </span>
+                        <h4 className="font-extrabold text-base text-slate-100">
+                          {camp.campusName}
+                        </h4>
+                        <span className="text-2xs text-slate-400 block mt-0.5">
+                          {camp.evidenceSummary}
+                        </span>
+                      </div>
+                      <span className={`text-3xs font-bold uppercase border px-2.5 py-1 rounded-full shrink-0 ${badgeStyle}`}>
+                        {camp.statusLabel}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                      <div className="bg-slate-950/40 border border-slate-800/80 rounded-xl p-3">
+                        <span className="text-slate-400 text-3xs block">Chi phí / CPL (CRM)</span>
+                        <span className="font-bold text-slate-100 block mt-0.5">{formatVNDValue(camp.spend)}</span>
+                        <span className="text-slate-400 text-3xs block">CPL: {formatVNDValue(camp.cpl)}</span>
+                      </div>
+                      <div className="bg-slate-950/40 border border-slate-800/80 rounded-xl p-3">
+                        <span className="text-slate-400 text-3xs block">Leads (CRM) / Meta</span>
+                        <span className="font-bold text-slate-100 block mt-0.5">{formatNumber(camp.leads)} CRM</span>
+                        <span className="text-slate-400 text-3xs block">
+                          Meta (nền tảng): {formatNumber(camp.metaLeads)} · CTR {formatPercent(camp.ctr)}
+                        </span>
+                      </div>
+                      <div className="bg-slate-950/40 border border-slate-800/80 rounded-xl p-3">
+                        <span className="text-slate-400 text-3xs block">Tổng QL đạt chuẩn trong kỳ</span>
+                        <span className="font-bold text-slate-100 block mt-0.5">
+                          {formatNumber(camp.qualifiedLeads)} / {formatNumber(camp.kpiTargetQL)}
+                        </span>
+                        <span className="text-slate-400 text-3xs block">
+                          Đạt: {formatPercent(camp.achievementRate)}
+                        </span>
+                      </div>
+                      <div className="bg-slate-950/40 border border-slate-800/80 rounded-xl p-3">
+                        <span className="text-slate-400 text-3xs block">CPQL / Lead→QL</span>
+                        <span className="font-bold text-indigo-300 block mt-0.5">{formatVNDValue(camp.cpql)}</span>
+                        <span className="text-slate-400 text-3xs block">
+                          Cohort: {formatPercent(camp.leadToQlRate)}
+                        </span>
+                      </div>
+                    </div>
+                    {camp.qlBreakdown && camp.qlBreakdown.total !== null && (
+                      <div className="text-3xs text-slate-300 bg-slate-950/30 border border-slate-800/60 rounded-lg px-3 py-2 space-y-0.5">
+                        <div className="font-bold text-slate-200">
+                          Tổng QL đạt chuẩn trong kỳ ({camp.qlBreakdown.total}):
+                        </div>
+                        <div className="flex flex-wrap gap-x-4 gap-y-0.5">
+                          <span>• {camp.qlBreakdown.sameMonthLabel}: <strong className="text-slate-100">{camp.qlBreakdown.sameMonth}</strong></span>
+                          <span>• {camp.qlBreakdown.priorMonthsLabel}: <strong className="text-slate-100">{camp.qlBreakdown.priorMonths}</strong></span>
+                          {(camp.qlBreakdown.unknownCreationMonth ?? 0) > 0 && (
+                            <span>• {camp.qlBreakdown.unknownCreationMonthLabel}: <strong className="text-amber-300">{camp.qlBreakdown.unknownCreationMonth}</strong></span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                    {camp.leadToQlBasis && (
+                      <p className="text-3xs text-slate-400 bg-slate-950/30 border border-slate-800/60 rounded-lg px-3 py-1.5">
+                        {camp.leadToQlBasis}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="bg-indigo-950/20 border border-indigo-500/20 rounded-xl p-3.5 space-y-1">
+                    <span className="text-3xs font-extrabold text-indigo-400 uppercase tracking-wider block">
+                      Hành động tiếp theo (Evidence-based)
+                    </span>
+                    <p className="text-xs text-slate-200 leading-relaxed">{camp.nextAction}</p>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* 2. Data Quality Audit Banner */}
       <div className="bg-slate-900/60 border border-slate-800/80 rounded-2xl overflow-hidden shadow-xl">
@@ -465,15 +662,43 @@ export default function DiagnosisTab({ filters, triggerRefresh }: DiagnosisTabPr
                 contentStyle={{ backgroundColor: '#0b1325', borderColor: '#334155', borderRadius: '12px' }}
                 labelFormatter={d => d}
                 formatter={(value: unknown, name: unknown) => [
-                  name === 'spend' ? formatVNDValue(Number(value)) : String(value),
-                  name === 'spend' ? 'Spend' : 'QLs'
+                  name === 'spend'
+                    ? formatVNDValue(Number(value))
+                    : value === null || value === undefined
+                      ? 'N/A'
+                      : String(value),
+                  name === 'spend' ? 'Spend' : 'QLs xác nhận'
                 ]}
               />
               <Area yAxisId="left" type="monotone" dataKey="spend" name="spend" stroke="#6366f1" strokeWidth={2} fillOpacity={1} fill="url(#spendGrad)" />
-              <Area yAxisId="right" type="monotone" dataKey="qualifiedLeads" name="qualifiedLeads" stroke="#14b8a6" strokeWidth={2} fillOpacity={1} fill="url(#qlGrad)" />
+              <Area yAxisId="right" type="monotone" dataKey="qualifiedLeads" name="qualifiedLeads" stroke="#14b8a6" strokeWidth={2} fillOpacity={1} fill="url(#qlGrad)" connectNulls={false} />
             </AreaChart>
           </ResponsiveContainer>
         </div>
+        {dailyTrends.length > 0 && (
+          <div className="mt-4 pt-4 border-t border-slate-800/70 space-y-2">
+            {summary.summaryReconciliationNote && (
+              <p className="text-2xs text-slate-400">{summary.summaryReconciliationNote}</p>
+            )}
+            <div className="flex flex-wrap gap-2">
+              {dailyTrends.map((d) => {
+                const pillStyle =
+                  d.dayStatus === 'verified_with_ql'
+                    ? 'bg-teal-500/15 text-teal-300 border-teal-500/30'
+                    : d.dayStatus === 'verified_zero'
+                      ? 'bg-slate-800/70 text-slate-300 border-slate-700'
+                      : d.dayStatus === 'missing_day'
+                        ? 'bg-slate-950/60 text-slate-500 border-slate-800 border-dashed'
+                        : 'bg-amber-500/10 text-amber-300 border-amber-500/30';
+                return (
+                  <span key={d.date} className={`text-3xs px-2.5 py-1 rounded-lg border ${pillStyle}`}>
+                    {d.date.slice(5)}: {d.qualifiedLeads !== null ? `${d.qualifiedLeads} QL` : 'N/A'} ({d.dayStatusLabel || d.dayStatus})
+                  </span>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* 5. Breakdown Tables */}
@@ -493,7 +718,7 @@ export default function DiagnosisTab({ filters, triggerRefresh }: DiagnosisTabPr
                   <tr className="border-b border-slate-800/80 text-slate-400 font-semibold">
                     <th className="py-2.5">Segment</th>
                     <th className="py-2.5 text-right">Spend</th>
-                    <th className="py-2.5 text-right">Leads</th>
+                    <th className="py-2.5 text-right">Leads (CRM)</th>
                     <th className="py-2.5 text-right">QLs</th>
                     <th className="py-2.5 text-right">Rate</th>
                     <th className="py-2.5 text-right">CPQL</th>
@@ -504,7 +729,13 @@ export default function DiagnosisTab({ filters, triggerRefresh }: DiagnosisTabPr
                   {segmentBreakdown.map((seg: SegmentBreakdownItem, index: number) => {
                     let statusColor = 'bg-emerald-500';
                     let statusText = 'On Track';
-                    if (seg.status === 'critical') {
+                    if (seg.status === 'unknown_crm') {
+                      statusColor = 'bg-slate-400';
+                      statusText = 'CRM N/A';
+                    } else if (seg.status === 'partial_crm') {
+                      statusColor = 'bg-amber-400';
+                      statusText = 'CRM Partial';
+                    } else if (seg.status === 'critical') {
                       statusColor = 'bg-rose-500';
                       statusText = 'Critical';
                     } else if (seg.status === 'at_risk') {
@@ -520,7 +751,7 @@ export default function DiagnosisTab({ filters, triggerRefresh }: DiagnosisTabPr
                         </td>
                         <td className="py-3 text-right">{formatVNDValue(seg.spend)}</td>
                         <td className="py-3 text-right">{formatNumber(seg.leads)}</td>
-                        <td className="py-3 text-right font-extrabold text-slate-100">{seg.qualifiedLeads}</td>
+                        <td className="py-3 text-right font-extrabold text-slate-100">{formatNumber(seg.qualifiedLeads)}</td>
                         <td className="py-3 text-right">{formatPercent(seg.leadToQlRate)}</td>
                         <td className="py-3 text-right text-indigo-300">{formatVNDValue(seg.cpql)}</td>
                         <td className="py-3 text-center">
@@ -552,7 +783,7 @@ export default function DiagnosisTab({ filters, triggerRefresh }: DiagnosisTabPr
                   <tr className="border-b border-slate-800/80 text-slate-400 font-semibold">
                     <th className="py-2.5">Angle / Hook</th>
                     <th className="py-2.5 text-right">Spend</th>
-                    <th className="py-2.5 text-right">Leads</th>
+                    <th className="py-2.5 text-right">Leads (CRM)</th>
                     <th className="py-2.5 text-right">QLs</th>
                     <th className="py-2.5 text-right">Rate</th>
                     <th className="py-2.5 text-right">CPL</th>
@@ -568,7 +799,7 @@ export default function DiagnosisTab({ filters, triggerRefresh }: DiagnosisTabPr
                       </td>
                       <td className="py-3 text-right">{formatVNDValue(c.spend)}</td>
                       <td className="py-3 text-right">{formatNumber(c.leads)}</td>
-                      <td className="py-3 text-right font-extrabold text-slate-100">{c.qualifiedLeads}</td>
+                      <td className="py-3 text-right font-extrabold text-slate-100">{formatNumber(c.qualifiedLeads)}</td>
                       <td className="py-3 text-right">{formatPercent(c.leadToQlRate)}</td>
                       <td className="py-3 text-right text-slate-400">{formatVNDValue(c.cpl)}</td>
                       <td className="py-3 text-right text-indigo-300 font-semibold">{formatVNDValue(c.cpql)}</td>

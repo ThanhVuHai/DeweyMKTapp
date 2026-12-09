@@ -110,8 +110,10 @@ test('Active Job Protection: Concurrency guard protects genuinely active running
   const originalFindMany = prisma.syncJob.findMany;
   const originalFindFirst = prisma.syncJob.findFirst;
   const originalExpected = process.env.EXPECTED_NEON_ENDPOINT_ID;
+  const originalDatabaseUrl = process.env.DATABASE_URL;
 
   try {
+    process.env.DATABASE_URL = 'file:./dev.db';
     process.env.EXPECTED_NEON_ENDPOINT_ID = 'local-sqlite';
 
     // 1. Stale scan returns empty (active job is within lease)
@@ -150,6 +152,11 @@ test('Active Job Protection: Concurrency guard protects genuinely active running
     prisma.syncJob.findMany = originalFindMany;
     prisma.syncJob.findFirst = originalFindFirst;
     process.env.EXPECTED_NEON_ENDPOINT_ID = originalExpected;
+    if (originalDatabaseUrl === undefined) {
+      delete process.env.DATABASE_URL;
+    } else {
+      process.env.DATABASE_URL = originalDatabaseUrl;
+    }
   }
 });
 
@@ -233,8 +240,10 @@ test('LIVE/MOCK Isolation: Rejects mock tokens for real sync execution', async (
 
   const originalEnv = process.env.NODE_ENV;
   const originalExpected = process.env.EXPECTED_NEON_ENDPOINT_ID;
+  const originalDatabaseUrl = process.env.DATABASE_URL;
   try {
     (process.env as Record<string, string>).NODE_ENV = 'production';
+    process.env.DATABASE_URL = 'file:./dev.db';
     process.env.EXPECTED_NEON_ENDPOINT_ID = 'local-sqlite'; // Ensure isolation passes to test mock token rejection
 
     await assert.rejects(
@@ -250,6 +259,11 @@ test('LIVE/MOCK Isolation: Rejects mock tokens for real sync execution', async (
   } finally {
     (process.env as Record<string, string>).NODE_ENV = originalEnv;
     process.env.EXPECTED_NEON_ENDPOINT_ID = originalExpected;
+    if (originalDatabaseUrl === undefined) {
+      delete process.env.DATABASE_URL;
+    } else {
+      process.env.DATABASE_URL = originalDatabaseUrl;
+    }
   }
 });
 

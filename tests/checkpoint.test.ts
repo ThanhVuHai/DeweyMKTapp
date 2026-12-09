@@ -266,10 +266,12 @@ test('Task 2.4 (Test D): Completed dates are not unnecessarily fetched again in 
 
 test('Task 2.4 (Test H): Concurrency protection prevents Force Sync from releasing active lock', async () => {
   const originalExpected = process.env.EXPECTED_NEON_ENDPOINT_ID;
+  const originalDatabaseUrl = process.env.DATABASE_URL;
   const originalFindFirst = prisma.syncJob.findFirst;
 
   try {
-    // Permit write guard check in test environment
+    // Permit write guard check in isolated unit test environment
+    process.env.DATABASE_URL = 'file:./dev.db';
     process.env.EXPECTED_NEON_ENDPOINT_ID = 'local-sqlite';
 
     const activeRunningJob = {
@@ -307,6 +309,11 @@ test('Task 2.4 (Test H): Concurrency protection prevents Force Sync from releasi
     );
   } finally {
     process.env.EXPECTED_NEON_ENDPOINT_ID = originalExpected;
+    if (originalDatabaseUrl === undefined) {
+      delete process.env.DATABASE_URL;
+    } else {
+      process.env.DATABASE_URL = originalDatabaseUrl;
+    }
     prisma.syncJob.findFirst = originalFindFirst;
   }
 });

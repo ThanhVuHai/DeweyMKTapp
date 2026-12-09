@@ -7,7 +7,7 @@
     "build": "prisma generate && next build --webpack",
     "start": "next start",
     "lint": "eslint",
-    "test": "tsx --test tests/metrics.test.ts tests/recommendations.test.ts tests/meta.test.ts tests/metaSyncReadOnly.test.ts tests/systemPreflight.test.ts tests/metaSyncEngine.test.ts tests/logger.test.ts tests/checkpoint.test.ts tests/reconciliation.test.ts tests/dataHealth.test.ts"
+    "test": "tsx --test tests/metrics.test.ts tests/recommendations.test.ts tests/meta.test.ts tests/metaSyncReadOnly.test.ts tests/systemPreflight.test.ts tests/metaSyncEngine.test.ts tests/logger.test.ts tests/checkpoint.test.ts tests/reconciliation.test.ts tests/dataHealth.test.ts tests/morningBrief.test.ts tests/crmImport.test.ts"
   },
   "dependencies": {
     "@prisma/client": "^6.19.3",
@@ -18,6 +18,7 @@
     "@radix-ui/react-tabs": "^1.1.14",
     "@radix-ui/react-toast": "^1.2.16",
     "clsx": "^2.1.1",
+    "googleapis": "^191.0.0",
     "lucide-react": "^1.18.0",
     "next": "^16.4.4",
     "react": "19.2.4",
