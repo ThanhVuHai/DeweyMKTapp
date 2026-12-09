@@ -121,6 +121,11 @@ test('CRM dedup and coverage guard: deduplicates same phone+creationDate and nev
   });
   assert.equal(coverage, 'unknown');
 
-  const csvPath = path.join(process.cwd(), 'data', 'crm_sample.csv');
-  assert.ok(fs.existsSync(csvPath));
+  const syntheticCsv = [
+    'ID,SĐT,Ngày Tạo Lead,Trạng thái Lead,Trạng Thái Qlead,Cơ sở,UTM Campaign,UTM Content,Nguồn cấp 2,Ngày Qlead,Angle,True UTM Content',
+    '5438549000490000001,0901112223,01/12/2026,Đang chăm sóc,Lead,Cầu Giấy,CampA,RawA,Facebook Leadads,,AngleA,CanonA',
+    '5438549000490000002,0901112224,02/12/2026,Đang chăm sóc,Qualified Lead,Tây Hồ Tây,CampB,RawB,Facebook Leadads,02/12/2026,AngleB,',
+  ].join('\n');
+  const parsedFixture = parseCrmCsv(syntheticCsv);
+  assert.equal(parsedFixture.length, 2);
 });
