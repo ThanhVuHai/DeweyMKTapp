@@ -43,11 +43,12 @@ export async function GET(request: Request) {
       },
     });
 
-    // Also get last successful sync and record counts for GIS Hà Nội
-    const targetAccountId = 'act_1380498158917028';
+    // Last successful sync and persisted counts: for the requested account, or all accounts (DEW-102)
+    const targetAccountId = adAccountId || 'ALL';
+    const accountRelationFilter = adAccountId ? { adAccount: { accountId: adAccountId } } : {};
     const lastSuccessJob = await prisma.syncJob.findFirst({
       where: {
-        adAccountId: targetAccountId,
+        ...(adAccountId ? { adAccountId } : {}),
         status: 'success',
       },
       orderBy: { finishedAt: 'desc' },
@@ -55,22 +56,22 @@ export async function GET(request: Request) {
 
     const [campaignCount, adsetCount, adCount, insightsCount] = await Promise.all([
       prisma.campaign.count({
-        where: { adAccount: { accountId: targetAccountId } },
+        where: accountRelationFilter,
       }),
       prisma.adSet.count({
-        where: { adAccount: { accountId: targetAccountId } },
+        where: accountRelationFilter,
       }),
       prisma.ad.count({
-        where: { adAccount: { accountId: targetAccountId } },
+        where: accountRelationFilter,
       }),
       prisma.insightsDaily.count({
-        where: { adAccount: { accountId: targetAccountId } },
+        where: accountRelationFilter,
       }),
     ]);
 
-    // Aggregate spend, impressions, clicks stored in Neon for GIS Hà Nội
+    // Aggregate spend, impressions, clicks stored in Neon for the same scope
     const aggregates = await prisma.insightsDaily.aggregate({
-      where: { adAccount: { accountId: targetAccountId } },
+      where: accountRelationFilter,
       _sum: {
         spend: true,
         impressions: true,

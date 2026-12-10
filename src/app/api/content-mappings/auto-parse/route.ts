@@ -1,9 +1,13 @@
 import { NextResponse } from 'next/server';
+import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { parseNamingConvention } from '@/lib/namingConvention';
 import { cookies } from 'next/headers';
 
-export async function POST() {
+export async function POST(request: Request) {
+  const unauthorized = await requireAuth(request);
+  if (unauthorized) return unauthorized;
+
   try {
     // 1. Fetch ads that do NOT have a content mapping
     const adsWithoutMapping = await prisma.ad.findMany({

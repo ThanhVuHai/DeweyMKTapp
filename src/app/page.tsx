@@ -8,6 +8,8 @@ import {
   AlertTriangle, Database
 } from 'lucide-react';
 import { formatVNDFull } from '@/lib/metrics';
+import AccountMultiSelect from '@/components/AccountMultiSelect';
+import { CONFIGURED_GRADES, formatGradeLabel, mergeAndSortGrades } from '@/lib/kpiScope';
 
 // Tabs imports
 import OverviewTab from '@/components/OverviewTab';
@@ -58,7 +60,9 @@ export default function DashboardPage() {
   const [loggingIn, setLoggingIn] = React.useState(false);
 
   // Global Filters
-  const [selectedAccount, setSelectedAccount] = React.useState('act_2938472948');
+  // Applied account filter (Meta account IDs, act_...). Empty = all accounts.
+  const [selectedAccountIds, setSelectedAccountIds] = React.useState<string[]>([]);
+  const accountIdsParam = selectedAccountIds.join(',');
   const [dateFrom, setDateFrom] = React.useState('2026-12-01');
   const [dateTo, setDateTo] = React.useState('2026-12-04');
   const [campus, setCampus] = React.useState('');
@@ -68,7 +72,9 @@ export default function DashboardPage() {
   const [triggerRefresh, setTriggerRefresh] = React.useState(0);
   const [syncing, setSyncing] = React.useState(false);
   const [seeding, setSeeding] = React.useState(false);
+  const [demoResetEnabled, setDemoResetEnabled] = React.useState(false);
   const [accountsList, setAccountsList] = React.useState<AdAccountOption[]>([]);
+  const [gradeOptions, setGradeOptions] = React.useState<string[]>([...CONFIGURED_GRADES]);
 
   // Sync Now Modal state
   interface DailyChunkData {
@@ -117,7 +123,7 @@ export default function DashboardPage() {
     error?: string;
   }
   const [showSyncModal, setShowSyncModal] = React.useState(false);
-  const [syncModalAccount, setSyncModalAccount] = React.useState('act_1380498158917028');
+  const [syncModalAccount, setSyncModalAccount] = React.useState(''); // Meta account ID (act_...)
   const [syncModalDateFrom, setSyncModalDateFrom] = React.useState('2026-10-01');
   const [syncModalDateTo, setSyncModalDateTo] = React.useState('2026-10-31');
   const [syncForce, setSyncForce] = React.useState(false);
@@ -144,6 +150,10 @@ export default function DashboardPage() {
   };
 
   const handleExecuteSyncNow = async () => {
+    if (!syncModalAccount) {
+      setSyncError('Vui lòng chọn tài khoản quảng cáo cần đồng bộ.');
+      return;
+    }
     setSyncing(true);
     setSyncError(null);
     setSyncResultData(null);
@@ -282,6 +292,20 @@ export default function DashboardPage() {
           });
           setAccountsList(Array.from(map.values()));
         }
+
+        const demoRes = await fetch('/api/sync/seed');
+        if (demoRes.ok) {
+          const demoData = (await demoRes.json()) as { enabled?: boolean };
+          if (!ignore) setDemoResetEnabled(demoData.enabled === true);
+        }
+
+        const gradeRes = await fetch('/api/filters/grades');
+        if (gradeRes.ok) {
+          const gradeData = (await gradeRes.json()) as { grades?: string[] };
+          if (!ignore && Array.isArray(gradeData.grades)) {
+            setGradeOptions(mergeAndSortGrades(gradeData.grades));
+          }
+        }
       } catch {
         // Ignored
       }
@@ -365,7 +389,7 @@ export default function DashboardPage() {
 
   const renderActiveTabContent = () => {
     const filters = {
-      accountId: selectedAccount,
+      accountIds: accountIdsParam,
       dateFrom,
       dateTo,
       campus,
@@ -379,7 +403,7 @@ export default function DashboardPage() {
       case 'executive':
         return (
           <ExecutiveTab 
-            filters={{ dateFrom, dateTo }} 
+            filters={{ accountIds: accountIdsParam, dateFrom, dateTo }} 
             currentRole="admin" 
             triggerRefresh={triggerRefresh}
             onRefresh={() => setTriggerRefresh(prev => prev + 1)}
@@ -390,7 +414,7 @@ export default function DashboardPage() {
       case 'content':
         return (
           <ContentTab 
-            filters={{ dateFrom, dateTo }} 
+            filters={{ accountIds: accountIdsParam, dateFrom, dateTo }} 
             triggerRefresh={triggerRefresh}
             onRefresh={() => setTriggerRefresh(prev => prev + 1)}
           />
@@ -571,26 +595,16 @@ export default function DashboardPage() {
             {/* Ad Account Selector */}
             <div className="flex items-center space-x-2 bg-slate-900 border border-slate-800 rounded-xl px-3 py-1.5 shadow-inner">
               <span className="text-3xs text-slate-400 font-bold uppercase tracking-wider">Account:</span>
-              <select 
-                value={selectedAccount}
-                onChange={e => setSelectedAccount(e.target.value)}
-                className="bg-transparent border-0 text-slate-200 text-xs font-semibold focus:outline-none cursor-pointer max-w-[200px] truncate"
-              >
-                <option value="" className="bg-slate-900 text-slate-200">
-                  Tất cả tài khoản
-                </option>
-                {accountsList.length > 0 ? (
-                  accountsList.map(acc => (
-                    <option key={acc.accountId} value={acc.accountId} className="bg-slate-900 text-slate-200">
-                      {acc.accountName || acc.accountId}
-                    </option>
-                  ))
-                ) : (
-                  <option value="act_2938472948" className="bg-slate-900 text-slate-200">
-                    Dewey Main (Demo)
-                  </option>
-                )}
-              </select>
+              <AccountMultiSelect
+                accounts={accountsList.map(acc => ({
+                  accountId: acc.accountId,
+                  accountName: acc.accountName || acc.accountId,
+                  currency: acc.currency,
+                  status: acc.status,
+                }))}
+                value={selectedAccountIds}
+                onApply={setSelectedAccountIds}
+              />
             </div>
 
             {/* Campus Selector */}
@@ -618,10 +632,12 @@ export default function DashboardPage() {
                 onChange={e => setGrade(e.target.value)}
                 className="bg-transparent border-0 text-slate-200 text-3xs font-semibold focus:outline-none"
               >
-                <option value="" className="bg-slate-900">Tất cả</option>
-                <option value="G1" className="bg-slate-900">Lớp 1</option>
-                <option value="G6" className="bg-slate-900">Lớp 6</option>
-                <option value="G10" className="bg-slate-900">Lớp 10</option>
+                <option value="" className="bg-slate-900">Tất cả khối</option>
+                {gradeOptions.map(g => (
+                  <option key={g} value={g} className="bg-slate-900">
+                    {formatGradeLabel(g)}
+                  </option>
+                ))}
               </select>
             </div>
           </div>
@@ -668,7 +684,8 @@ export default function DashboardPage() {
               <span>{syncing ? 'Syncing...' : 'Sync Now'}</span>
             </button>
 
-            {/* Seed Demo Data Button */}
+            {/* Seed Demo Data Button (only when ENABLE_DEMO_RESET=true outside production) */}
+            {demoResetEnabled && (
             <button
               onClick={handleSeedDemoData}
               disabled={seeding}
@@ -678,6 +695,7 @@ export default function DashboardPage() {
               <Sparkles className="w-3 h-3 text-amber-400" />
               <span>{seeding ? 'Seeding...' : 'Reset Demo'}</span>
             </button>
+            )}
           </div>
         </header>
 
@@ -720,20 +738,21 @@ export default function DashboardPage() {
                   onChange={e => setSyncModalAccount(e.target.value)}
                   className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-slate-200 text-xs focus:outline-none"
                 >
-                  <option value="act_1380498158917028">
-                    GIS Hà Nội (act_1380498158917028) — [ĐÃ KÍCH HOẠT SYNC]
+                  <option value="" disabled>
+                    — Chọn tài khoản —
                   </option>
-                  {accountsList
-                    .filter(a => a.accountId !== 'act_1380498158917028')
-                    .map(a => (
-                      <option key={a.accountId} value={a.accountId} disabled>
-                        {a.accountName} ({a.accountId}) — [Chưa kích hoạt cho Task 2]
+                  {accountsList.map(a => {
+                    const isActive = (a.status || 'ACTIVE').toUpperCase() === 'ACTIVE';
+                    return (
+                      <option key={a.accountId} value={a.accountId} disabled={!isActive}>
+                        {a.accountName} ({a.accountId}){isActive ? '' : ` — [${a.status}]`}
                       </option>
-                    ))}
+                    );
+                  })}
                 </select>
-                <p className="text-4xs text-amber-400/90 flex items-center gap-1">
+                <p className="text-4xs text-slate-500 flex items-center gap-1">
                   <AlertTriangle className="w-3 h-3 shrink-0" />
-                  Trong giai đoạn nghiệm thu Task 2, chỉ tài khoản GIS Hà Nội được phép đồng bộ để đảm bảo an toàn.
+                  Chỉ tài khoản đã liên kết và ở trạng thái ACTIVE mới được đồng bộ (chỉ đọc từ Meta).
                 </p>
               </div>
 

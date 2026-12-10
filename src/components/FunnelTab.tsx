@@ -6,7 +6,7 @@ import { formatPercent, formatNumber } from '@/lib/metrics';
 
 interface FunnelTabProps {
   filters: {
-    accountId: string;
+    accountIds: string; // comma-separated Meta account IDs; empty = all accounts
     dateFrom: string;
     dateTo: string;
     campus: string;
@@ -46,7 +46,7 @@ export default function FunnelTab({ filters, triggerRefresh }: FunnelTabProps) {
       setError(null);
       try {
         const queryParams = new URLSearchParams({
-          accountId: filters.accountId,
+          accountIds: filters.accountIds,
           dateFrom: filters.dateFrom,
           dateTo: filters.dateTo,
           campus: filters.campus,

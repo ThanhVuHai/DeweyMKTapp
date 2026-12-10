@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert';
 import {
   MetaSyncEngine,
-  ENABLED_ACCOUNTS_FOR_SYNC,
+  evaluateAccountSyncEligibility,
   normalizeSyncDate,
   splitDateRangeToDays,
   batchProcess,
@@ -160,27 +160,73 @@ test('Active Job Protection: Concurrency guard protects genuinely active running
   }
 });
 
-test('MetaSyncEngine: Rejects accounts outside the enabled scope', async () => {
-  const connection = {
-    id: 'conn_test_scope',
-    accessToken: 'test-token-valid',
-  };
+test('MetaSyncEngine: Rejects accounts that are not registered (no auto-create via sync)', async () => {
+  const originalFindMany = prisma.syncJob.findMany;
+  const originalFindFirst = prisma.syncJob.findFirst;
+  const originalAccountFindUnique = prisma.adAccount.findUnique;
+  const originalCreate = prisma.syncJob.create;
+  const originalExpected = process.env.EXPECTED_NEON_ENDPOINT_ID;
+  const originalDatabaseUrl = process.env.DATABASE_URL;
+  let jobCreated = false;
+  try {
+    process.env.DATABASE_URL = 'file:./dev.db';
+    process.env.EXPECTED_NEON_ENDPOINT_ID = 'local-sqlite';
+    (prisma.syncJob as unknown as { findMany: unknown }).findMany = async () => [];
+    (prisma.syncJob as unknown as { findFirst: unknown }).findFirst = async () => null;
+    (prisma.adAccount as unknown as { findUnique: unknown }).findUnique = async () => null;
+    (prisma.syncJob as unknown as { create: unknown }).create = async () => {
+      jobCreated = true;
+      throw new Error('should not create a job');
+    };
 
-  await assert.rejects(
-    async () => {
-      await MetaSyncEngine.syncAdAccount(connection, {
-        adAccountId: 'act_999888777', // Unauthorized account
-      });
-    },
-    {
-      message: /chưa được bật tính năng đồng bộ tự động/,
+    await assert.rejects(
+      async () => {
+        await MetaSyncEngine.syncAdAccount(
+          { id: 'conn_test_scope', encryptedAccessToken: encrypt('EAABwZCs1234567890abcdefghijklmnopqrstuvwxyz1234567890') },
+          { adAccountId: 'act_999888777' }
+        );
+      },
+      { message: /chưa được liên kết trong hệ thống/ }
+    );
+    assert.strictEqual(jobCreated, false, 'No SyncJob may be created for an ineligible account');
+  } finally {
+    prisma.syncJob.findMany = originalFindMany;
+    prisma.syncJob.findFirst = originalFindFirst;
+    prisma.adAccount.findUnique = originalAccountFindUnique;
+    prisma.syncJob.create = originalCreate;
+    process.env.EXPECTED_NEON_ENDPOINT_ID = originalExpected;
+    if (originalDatabaseUrl === undefined) {
+      delete process.env.DATABASE_URL;
+    } else {
+      process.env.DATABASE_URL = originalDatabaseUrl;
     }
-  );
+  }
 });
 
-test('MetaSyncEngine: Allows whitelisted GIS Hà Nội account act_1380498158917028', () => {
-  assert.ok(ENABLED_ACCOUNTS_FOR_SYNC.includes('act_1380498158917028'));
-  assert.ok(ENABLED_ACCOUNTS_FOR_SYNC.includes('1380498158917028'));
+test('Account sync eligibility: any registered ACTIVE account on the connection is allowed (no hardcoded whitelist)', () => {
+  for (const accountId of ['act_1380498158917028', 'act_2938472948', 'act_9988776655']) {
+    assert.deepStrictEqual(
+      evaluateAccountSyncEligibility({ metaConnectionId: 'conn_1', status: 'ACTIVE' }, accountId, 'conn_1'),
+      { allowed: true }
+    );
+  }
+});
+
+test('Account sync eligibility: rejects unregistered, other-connection and non-ACTIVE accounts', () => {
+  assert.strictEqual(evaluateAccountSyncEligibility(null, 'act_1', 'conn_1').code, 'ACCOUNT_NOT_REGISTERED');
+  assert.strictEqual(
+    evaluateAccountSyncEligibility({ metaConnectionId: 'conn_2', status: 'ACTIVE' }, 'act_1', 'conn_1').code,
+    'ACCOUNT_CONNECTION_MISMATCH'
+  );
+  assert.strictEqual(
+    evaluateAccountSyncEligibility({ metaConnectionId: 'conn_1', status: 'DISABLED' }, 'act_1', 'conn_1').code,
+    'ACCOUNT_NOT_ACTIVE'
+  );
+  // Without a connection constraint (route pre-check), only registration + status apply
+  assert.strictEqual(
+    evaluateAccountSyncEligibility({ metaConnectionId: 'conn_2', status: 'ACTIVE' }, 'act_1').allowed,
+    true
+  );
 });
 
 test('Sync Jobs Endpoint: Rejects unauthenticated requests with HTTP 401', async () => {
@@ -229,6 +275,69 @@ test('Scheduled Cron Endpoint: Validates authorization when CRON_SECRET matches'
     assert.notStrictEqual(res.status, 401);
   } finally {
     process.env.CRON_SECRET = originalSecret;
+  }
+});
+
+test('DEW-102 Cron: syncs every ACTIVE account; a failure on one account does not block the others', async () => {
+  const originalSecret = process.env.CRON_SECRET;
+  const originalFindMany = prisma.adAccount.findMany;
+  const originalSync = MetaSyncEngine.syncAdAccount;
+  const realToken = encrypt('EAABwZCs1234567890abcdefghijklmnopqrstuvwxyz1234567890');
+  const mockToken = encrypt('EAABwXyzFakeTokenForDemoPurpose123456');
+  const synced: Array<{ adAccountId: string; connectionId: string; deadlineAt?: number }> = [];
+  let findManyArgs: unknown;
+  try {
+    process.env.CRON_SECRET = 'cron_multi_account_secret';
+    (prisma.adAccount as unknown as { findMany: unknown }).findMany = async (args: unknown) => {
+      findManyArgs = args;
+      return [
+        { accountId: 'act_111', accountName: 'Rate limited', metaConnection: { id: 'conn_a', encryptedAccessToken: realToken } },
+        { accountId: 'act_222', accountName: 'Healthy', metaConnection: { id: 'conn_b', encryptedAccessToken: realToken } },
+        { accountId: 'act_333', accountName: 'Demo token', metaConnection: { id: 'conn_c', encryptedAccessToken: mockToken } },
+      ];
+    };
+    (MetaSyncEngine as unknown as { syncAdAccount: unknown }).syncAdAccount = async (
+      connection: { id: string },
+      options: { adAccountId: string; deadlineAt?: number }
+    ) => {
+      synced.push({ adAccountId: options.adAccountId, connectionId: connection.id, deadlineAt: options.deadlineAt });
+      if (options.adAccountId === 'act_111') throw new Error('Meta rate limit (#17) for act_111');
+      return { status: 'SUCCESS', jobId: `job_${options.adAccountId}` };
+    };
+
+    const res = await cronHandler(
+      new Request('http://localhost:3000/api/cron/sync', {
+        headers: { Authorization: 'Bearer cron_multi_account_secret' },
+      })
+    );
+    assert.strictEqual(res.status, 200);
+    const body = (await res.json()) as {
+      success: boolean;
+      accounts: Array<{ adAccountId: string; status: string; error?: string }>;
+    };
+
+    // Only ACTIVE accounts on connected connections are selected — no hardcoded account
+    assert.deepStrictEqual(
+      (findManyArgs as { where: unknown }).where,
+      { status: 'ACTIVE', metaConnection: { status: 'connected' } }
+    );
+    // Each account uses its own connection, and all share one invocation deadline
+    assert.deepStrictEqual(synced.map(s => [s.adAccountId, s.connectionId]), [
+      ['act_111', 'conn_a'],
+      ['act_222', 'conn_b'],
+    ]);
+    assert.ok(synced.every(s => typeof s.deadlineAt === 'number' && s.deadlineAt === synced[0].deadlineAt));
+
+    const byId = Object.fromEntries(body.accounts.map(a => [a.adAccountId, a]));
+    assert.strictEqual(byId.act_111.status, 'FAILED');
+    assert.match(byId.act_111.error || '', /rate limit/);
+    assert.strictEqual(byId.act_222.status, 'SUCCESS', 'healthy account must still sync after another account fails');
+    assert.strictEqual(byId.act_333.status, 'SKIPPED_MOCK_TOKEN');
+    assert.strictEqual(body.success, false);
+  } finally {
+    process.env.CRON_SECRET = originalSecret;
+    prisma.adAccount.findMany = originalFindMany;
+    MetaSyncEngine.syncAdAccount = originalSync;
   }
 });
 

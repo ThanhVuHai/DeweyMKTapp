@@ -6,7 +6,7 @@ import { formatVND, formatPercent } from '@/lib/metrics';
 
 interface OptimizationTabProps {
   filters: {
-    accountId: string;
+    accountIds: string; // comma-separated Meta account IDs; empty = all accounts
     dateFrom: string;
     dateTo: string;
     campus: string;
@@ -80,7 +80,7 @@ export default function OptimizationTab({ filters, triggerRefresh }: Optimizatio
       try {
         const queryParams = new URLSearchParams({
           level,
-          accountId: filters.accountId,
+          accountIds: filters.accountIds,
           dateFrom: filters.dateFrom,
           dateTo: filters.dateTo,
           campus: filters.campus,

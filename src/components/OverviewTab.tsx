@@ -53,7 +53,7 @@ interface OverviewData {
 
 interface OverviewTabProps {
   filters: {
-    accountId: string;
+    accountIds: string; // comma-separated Meta account IDs; empty = all accounts
     dateFrom: string;
     dateTo: string;
     campus: string;
@@ -74,7 +74,7 @@ export default function OverviewTab({ filters, triggerRefresh }: OverviewTabProp
       setError(null);
       try {
         const queryParams = new URLSearchParams({
-          accountId: filters.accountId,
+          accountIds: filters.accountIds,
           dateFrom: filters.dateFrom,
           dateTo: filters.dateTo,
           campus: filters.campus,

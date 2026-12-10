@@ -3,7 +3,6 @@ import crypto from 'crypto';
 import { prisma } from '@/lib/db';
 import { verifyAuth } from '@/lib/auth';
 import { ReconciliationEngine } from '@/lib/sync/reconciliationEngine';
-import { ENABLED_ACCOUNTS_FOR_SYNC } from '@/lib/sync/metaSyncEngine';
 import { normalizeAdAccountId } from '@/lib/meta';
 import { Logger } from '@/lib/logger';
 import { assertDatabaseIsolation } from '@/lib/sync/preflightGuard';
@@ -40,21 +39,36 @@ export async function POST(request: Request) {
       connectionId,
     } = body;
 
-    const targetAccountId = adAccountId ? normalizeAdAccountId(adAccountId) : 'act_1380498158917028';
+    if (!adAccountId || typeof adAccountId !== 'string' || !adAccountId.trim()) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'Thiếu adAccountId: hãy chọn tài khoản quảng cáo cần đối soát.',
+          overallStatus: 'ERROR',
+          correlationId,
+        },
+        { status: 400 }
+      );
+    }
+    const targetAccountId = normalizeAdAccountId(adAccountId);
 
-    // 3. Strict Scope Enforcement
-    if (!ENABLED_ACCOUNTS_FOR_SYNC.includes(targetAccountId)) {
+    // 3. Scope: the account must be registered in AdAccount (DEW-102: no hardcoded whitelist)
+    const registeredAccount = await prisma.adAccount.findUnique({
+      where: { accountId: targetAccountId },
+      select: { id: true },
+    });
+    if (!registeredAccount) {
       await Logger.warn(
         'SYSTEM',
         'AccountScopeRejected',
-        `Tài khoản ${targetAccountId} nằm ngoài danh sách cấp phép đối soát.`,
+        `Tài khoản ${targetAccountId} chưa được liên kết trong hệ thống; từ chối đối soát.`,
         { correlationId, adAccountId: targetAccountId },
         { actor: actorEmail }
       );
       return NextResponse.json(
         {
           success: false,
-          error: `Tài khoản ${targetAccountId} chưa được cấp phép. Trong giai đoạn này chỉ tài khoản GIS Hà Nội (act_1380498158917028) được kích hoạt.`,
+          error: `Tài khoản ${targetAccountId} chưa được liên kết trong hệ thống. Hãy thêm tài khoản vào kết nối Meta trước khi đối soát.`,
           overallStatus: 'ERROR',
           correlationId,
         },

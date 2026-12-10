@@ -6,6 +6,7 @@ import { formatVND, formatPercent } from '@/lib/metrics';
 
 interface ContentTabProps {
   filters: {
+    accountIds?: string; // comma-separated Meta account IDs; empty = all accounts
     dateFrom: string;
     dateTo: string;
   };
@@ -66,6 +67,7 @@ export default function ContentTab({ filters, triggerRefresh, onRefresh }: Conte
           dateFrom: filters.dateFrom,
           dateTo: filters.dateTo,
         });
+        if (filters.accountIds) queryParams.set('accountIds', filters.accountIds);
 
         const res = await fetch(`/api/dashboard/content-performance?${queryParams.toString()}`);
         const result = (await res.json()) as ContentPerformanceResponse;

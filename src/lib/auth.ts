@@ -1,4 +1,5 @@
 import { cookies } from 'next/headers';
+import { NextResponse } from 'next/server';
 import { prisma } from './db';
 
 export const SINGLE_USER_PASSWORD =
@@ -148,6 +149,25 @@ export async function verifyAuth(request?: Request): Promise<AuthVerificationRes
     authenticated: false,
     user: null,
   };
+}
+
+/**
+ * Route guard built on verifyAuth: returns a 401 response when the caller is not authenticated,
+ * or null when the handler may proceed. Usage:
+ *   const unauthorized = await requireAuth(request);
+ *   if (unauthorized) return unauthorized;
+ */
+export async function requireAuth(request?: Request): Promise<NextResponse | null> {
+  const auth = await verifyAuth(request);
+  if (auth.authenticated) return null;
+  return NextResponse.json(
+    {
+      success: false,
+      errorCode: 'AUTH_REQUIRED',
+      error: 'Chưa đăng nhập. Vui lòng đăng nhập lại.',
+    },
+    { status: 401 }
+  );
 }
 
 /**

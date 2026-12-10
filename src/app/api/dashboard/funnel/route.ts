@@ -1,8 +1,18 @@
 import { NextResponse } from 'next/server';
+import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import {
+  adAccountWhere,
+  filterCrmLeadsByAccount,
+  readAccountFilterParam,
+  resolveAdAccountScope,
+} from '@/lib/accountScope';
 import { safeDivide } from '@/lib/metrics';
 
 export async function GET(request: Request) {
+  const unauthorized = await requireAuth(request);
+  if (unauthorized) return unauthorized;
+
   try {
     const { searchParams } = new URL(request.url);
     const dateFromParam = searchParams.get('dateFrom');
@@ -10,6 +20,7 @@ export async function GET(request: Request) {
     const campusFilter = searchParams.get('campus') || undefined;
     const gradeFilter = searchParams.get('grade') || undefined;
     const sourceFilter = searchParams.get('source') || undefined;
+    const accountScope = await resolveAdAccountScope(prisma, readAccountFilterParam(searchParams));
 
     // Default dates: last 30 days
     const now = new Date();
@@ -25,6 +36,7 @@ export async function GET(request: Request) {
     const insights = await prisma.insightsDaily.findMany({
       where: {
         level: 'ad',
+        ...adAccountWhere(accountScope),
         date: { gte: start, lte: end }
       }
     });
@@ -41,11 +53,14 @@ export async function GET(request: Request) {
     });
 
     // 2. Fetch CRM Leads
-    const crmLeads = await prisma.crmLead.findMany({
-      where: {
-        leadDate: { gte: start, lte: end }
-      }
-    });
+    const crmLeads = filterCrmLeadsByAccount(
+      await prisma.crmLead.findMany({
+        where: {
+          leadDate: { gte: start, lte: end }
+        }
+      }),
+      accountScope
+    );
 
     // 3. Filter and aggregate
     let totalImpressions = 0;

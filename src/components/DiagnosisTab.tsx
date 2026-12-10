@@ -9,7 +9,7 @@ import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContai
 
 interface DiagnosisTabProps {
   filters: {
-    accountId: string;
+    accountIds: string; // comma-separated Meta account IDs; empty = all accounts
     dateFrom: string;
     dateTo: string;
     campus: string;
@@ -47,6 +47,16 @@ interface QlCreationBreakdown {
   unknownCreationMonthLabel: string;
 }
 
+interface GradeAllocationProgressRow {
+  kind: 'allocated' | 'remaining';
+  label: string;
+  grades: string[];
+  targetLeads: number | null;
+  targetQualifiedLeads: number | null;
+  leads: number | null;
+  qualifiedLeads: number | null;
+}
+
 interface CampusBriefItem {
   campus: string;
   campusName: string;
@@ -65,6 +75,7 @@ interface CampusBriefItem {
   kpiTargetQL: number;
   qlGap: number | null;
   achievementRate: number | null;
+  gradeAllocationProgress?: { rows: GradeAllocationProgressRow[]; overAllocated: boolean } | null;
   leadToQlRate: number | null;
   leadToQlBasis?: string;
   cpl: number | null;
@@ -194,7 +205,7 @@ export default function DiagnosisTab({ filters, triggerRefresh }: DiagnosisTabPr
 
       try {
         const queryParams = new URLSearchParams({
-          accountId: filters.accountId,
+          accountIds: filters.accountIds,
           dateFrom: filters.dateFrom,
           dateTo: filters.dateTo,
           campus: filters.campus,
@@ -445,6 +456,47 @@ export default function DiagnosisTab({ filters, triggerRefresh }: DiagnosisTabPr
                         </span>
                       </div>
                     </div>
+                    {camp.gradeAllocationProgress && (
+                      <div className="text-3xs text-slate-300 bg-slate-950/30 border border-slate-800/60 rounded-lg px-3 py-2 space-y-1">
+                        <div className="font-bold text-slate-200">Tiến độ theo phân bổ khối</div>
+                        <table className="w-full">
+                          <thead className="text-slate-500">
+                            <tr>
+                              <th className="text-left font-semibold py-0.5">Nhóm</th>
+                              <th className="text-right font-semibold py-0.5">Leads (CRM) / Mục tiêu</th>
+                              <th className="text-right font-semibold py-0.5">QL / Mục tiêu</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {camp.gradeAllocationProgress.rows.map(row => (
+                              <tr key={`${row.kind}-${row.label}`} className="border-t border-slate-800/40">
+                                <td className="py-0.5">
+                                  <span className={row.kind === 'remaining' ? 'text-slate-400' : 'text-slate-200 font-semibold'}>
+                                    {row.label}
+                                  </span>
+                                  {row.kind === 'remaining' && row.grades.length > 0 && (
+                                    <span className="text-slate-500 block">
+                                      {row.grades.map(g => g.replace(/^G(\d+)$/i, 'K$1')).join(', ')} · kể cả lead chưa gắn khối
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="text-right py-0.5 text-slate-100">
+                                  {formatNumber(row.leads)} / {formatNumber(row.targetLeads)}
+                                </td>
+                                <td className="text-right py-0.5 text-slate-100">
+                                  {formatNumber(row.qualifiedLeads)} / {formatNumber(row.targetQualifiedLeads)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                        {camp.gradeAllocationProgress.overAllocated && (
+                          <div className="text-amber-300">
+                            Tổng phân bổ theo khối đang vượt KPI chung cơ sở; KPI chính thức vẫn là KPI chung cơ sở.
+                          </div>
+                        )}
+                      </div>
+                    )}
                     {camp.qlBreakdown && camp.qlBreakdown.total !== null && (
                       <div className="text-3xs text-slate-300 bg-slate-950/30 border border-slate-800/60 rounded-lg px-3 py-2 space-y-0.5">
                         <div className="font-bold text-slate-200">

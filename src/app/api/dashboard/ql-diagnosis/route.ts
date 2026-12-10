@@ -1,5 +1,12 @@
 import { NextResponse } from 'next/server';
+import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import {
+  adAccountWhere,
+  filterCrmLeadsByAccount,
+  readAccountFilterParam,
+  resolveAdAccountScope,
+} from '@/lib/accountScope';
 import {
   computeMorningBriefDiagnosis,
   getVnCalendarParts,
@@ -22,6 +29,9 @@ function parseVnBoundary(dateStr: string, boundary: 'start' | 'end'): Date {
 }
 
 export async function GET(request: Request) {
+  const unauthorized = await requireAuth(request);
+  if (unauthorized) return unauthorized;
+
   try {
     const { searchParams } = new URL(request.url);
     const dateFromStr = searchParams.get('dateFrom');
@@ -29,7 +39,7 @@ export async function GET(request: Request) {
     const campusFilter = searchParams.get('campus') || undefined;
     const gradeFilter = searchParams.get('grade') || undefined;
     const sourceFilter = searchParams.get('source') || undefined;
-    const accountIdFilter = searchParams.get('accountId') || undefined;
+    const accountFilter = readAccountFilterParam(searchParams);
 
     if (!dateFromStr || !dateToStr) {
       return NextResponse.json(
@@ -52,51 +62,33 @@ export async function GET(request: Request) {
     const histStart = new Date(start.getTime() - durationMs - 1);
     const histEnd = new Date(start.getTime() - 1);
 
-    // Resolve AdAccount by either internal UUID (id) or Meta accountId (act_...)
-    let resolvedAdAccountId: string | undefined;
-    let accountAdIds: Set<string> | null = null;
-    let accountCampaignIds: Set<string> | null = null;
+    // Resolve the account filter (one or more Meta act_... IDs or internal UUIDs) via the shared helper
+    const accountScope = await resolveAdAccountScope(prisma, accountFilter);
+    const scopedAccountIds = accountScope.kind === 'accounts' ? accountScope.adAccountIds : undefined;
 
-    if (accountIdFilter) {
-      const adAccount = await prisma.adAccount.findFirst({
-        where: {
-          OR: [{ id: accountIdFilter }, { accountId: accountIdFilter }],
-        },
-        select: { id: true },
+    if (accountScope.kind === 'not_found') {
+      const emptyResult = computeMorningBriefDiagnosis({
+        dateFromStr,
+        dateToStr,
+        start,
+        end,
+        histStart,
+        histEnd,
+        insights: [],
+        crmLeads: [],
+        adMap: new Map(),
+        kpiTargets: [],
+        campusFilter,
+        gradeFilter,
+        sourceFilter,
       });
-
-      if (!adAccount) {
-        const emptyResult = computeMorningBriefDiagnosis({
-          dateFromStr,
-          dateToStr,
-          start,
-          end,
-          histStart,
-          histEnd,
-          insights: [],
-          crmLeads: [],
-          adMap: new Map(),
-          kpiTargets: [],
-          campusFilter,
-          gradeFilter,
-          sourceFilter,
-        });
-        return NextResponse.json(emptyResult);
-      }
-
-      resolvedAdAccountId = adAccount.id;
-      const accountAds = await prisma.ad.findMany({
-        where: { adAccountId: resolvedAdAccountId },
-        select: { adId: true, campaign: { select: { campaignId: true } } },
-      });
-      accountAdIds = new Set(accountAds.map(a => a.adId));
-      accountCampaignIds = new Set(accountAds.map(a => a.campaign.campaignId));
+      return NextResponse.json(emptyResult);
     }
 
     const insights = await prisma.insightsDaily.findMany({
       where: {
         level: 'ad',
-        adAccountId: resolvedAdAccountId,
+        ...adAccountWhere(accountScope),
         date: {
           gte: histStart,
           lte: end,
@@ -123,15 +115,8 @@ export async function GET(request: Request) {
       },
     });
 
-    // Scope CRM leads to the selected ad account when accountIdFilter is active
-    const crmLeads =
-      accountAdIds && accountCampaignIds
-        ? rawCrmLeads.filter(
-            l =>
-              (l.adId && accountAdIds.has(l.adId)) ||
-              (l.campaignId && accountCampaignIds.has(l.campaignId))
-          )
-        : rawCrmLeads;
+    // Scope CRM leads to the selected ad accounts (by ad or campaign Meta ID)
+    const crmLeads = filterCrmLeadsByAccount(rawCrmLeads, accountScope);
 
     const insightAdIds = insights.map(i => i.adId);
     const leadAdIds = crmLeads.map(l => l.adId).filter((id): id is string => !!id);
@@ -170,7 +155,7 @@ export async function GET(request: Request) {
     const coverageLogs = await prisma.syncLog.findMany({
       where: {
         eventType: 'CRM_COVERAGE_EVIDENCE',
-        ...(resolvedAdAccountId ? { adAccountId: resolvedAdAccountId } : {}),
+        ...(scopedAccountIds ? { adAccountId: { in: scopedAccountIds } } : {}),
       },
     });
 
@@ -207,7 +192,8 @@ export async function GET(request: Request) {
       adMap,
       kpiTargets,
       crmCoverageEvidence,
-      accountId: resolvedAdAccountId,
+      accountId: scopedAccountIds?.length === 1 ? scopedAccountIds[0] : undefined,
+      accountIds: scopedAccountIds,
       campusFilter,
       gradeFilter,
       sourceFilter,

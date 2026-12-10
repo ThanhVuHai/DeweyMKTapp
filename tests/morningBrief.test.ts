@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import { computeMorningBriefDiagnosis } from '../src/lib/morningBrief';
 import { buildMorningBriefTestFixtures } from '../src/lib/morningBriefFixtures';
 import { GET as getQlDiagnosis } from '../src/app/api/dashboard/ql-diagnosis/route';
+import { SINGLE_USER_PASSWORD } from '../src/lib/auth';
+
+// Dashboard APIs require authentication (DEW-103)
+const AUTH = { headers: { authorization: `Bearer ${SINGLE_USER_PASSWORD}` } };
 
 function makeWindow() {
   const start = new Date('2026-12-01');
@@ -546,14 +550,16 @@ test('Regression: qualified lead missing explicit qualification date is not fabr
 
 test('GET /api/dashboard/ql-diagnosis: account switching scopes both insights and CRM leads', async () => {
   const reqMain = new Request(
-    'http://localhost:3000/api/dashboard/ql-diagnosis?accountId=act_2938472948&dateFrom=2026-12-01&dateTo=2026-12-04'
+    'http://localhost:3000/api/dashboard/ql-diagnosis?accountId=act_2938472948&dateFrom=2026-12-01&dateTo=2026-12-04',
+    AUTH
   );
   const resMain = await getQlDiagnosis(reqMain);
   assert.equal(resMain.status, 200);
   const dataMain = await resMain.json();
 
   const reqSec = new Request(
-    'http://localhost:3000/api/dashboard/ql-diagnosis?accountId=act_9988776655&dateFrom=2026-12-01&dateTo=2026-12-04'
+    'http://localhost:3000/api/dashboard/ql-diagnosis?accountId=act_9988776655&dateFrom=2026-12-01&dateTo=2026-12-04',
+    AUTH
   );
   const resSec = await getQlDiagnosis(reqSec);
   assert.equal(resSec.status, 200);
@@ -575,7 +581,8 @@ test('GET /api/dashboard/ql-diagnosis: account switching scopes both insights an
 test('CG QL creation breakdown: Dec 2 = 1 (0+1) and Dec 1-4 = 4 (3+1) via API and domain', async () => {
   // Dec 2 only via API
   const reqDec2 = new Request(
-    'http://localhost:3000/api/dashboard/ql-diagnosis?accountId=act_2938472948&campus=CG&dateFrom=2026-12-02&dateTo=2026-12-02'
+    'http://localhost:3000/api/dashboard/ql-diagnosis?accountId=act_2938472948&campus=CG&dateFrom=2026-12-02&dateTo=2026-12-02',
+    AUTH
   );
   const resDec2 = await getQlDiagnosis(reqDec2);
   assert.equal(resDec2.status, 200);
@@ -591,7 +598,8 @@ test('CG QL creation breakdown: Dec 2 = 1 (0+1) and Dec 1-4 = 4 (3+1) via API an
 
   // Dec 1-4 via API
   const reqDec14 = new Request(
-    'http://localhost:3000/api/dashboard/ql-diagnosis?accountId=act_2938472948&campus=CG&dateFrom=2026-12-01&dateTo=2026-12-04'
+    'http://localhost:3000/api/dashboard/ql-diagnosis?accountId=act_2938472948&campus=CG&dateFrom=2026-12-01&dateTo=2026-12-04',
+    AUTH
   );
   const resDec14 = await getQlDiagnosis(reqDec14);
   assert.equal(resDec14.status, 200);

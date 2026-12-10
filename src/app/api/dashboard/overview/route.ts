@@ -1,11 +1,21 @@
 import { NextResponse } from 'next/server';
+import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import {
+  adAccountWhere,
+  filterCrmLeadsByAccount,
+  readAccountFilterParam,
+  resolveAdAccountScope,
+} from '@/lib/accountScope';
 import { calculateMetrics, calculatePacing, calculateForecast } from '@/lib/metrics';
 
 export async function GET(request: Request) {
+  const unauthorized = await requireAuth(request);
+  if (unauthorized) return unauthorized;
+
   try {
     const { searchParams } = new URL(request.url);
-    const accountId = searchParams.get('accountId') || undefined;
+    const accountFilter = readAccountFilterParam(searchParams);
     const dateFromParam = searchParams.get('dateFrom');
     const dateToParam = searchParams.get('dateTo');
     const campusFilter = searchParams.get('campus') || undefined;
@@ -22,11 +32,14 @@ export async function GET(request: Request) {
     start.setHours(0, 0, 0, 0);
     end.setHours(23, 59, 59, 999);
 
+    // Resolve the account filter (Meta act_... ID or internal UUID) to the internal AdAccount.id
+    const accountScope = await resolveAdAccountScope(prisma, accountFilter);
+
     // 1. Fetch daily insights at AD level to allow content mapping filters
     const insights = await prisma.insightsDaily.findMany({
       where: {
         level: 'ad',
-        adAccountId: accountId,
+        ...adAccountWhere(accountScope),
         date: {
           gte: start,
           lte: end,
@@ -49,15 +62,17 @@ export async function GET(request: Request) {
     });
 
     // Fetch CRM Leads in the date range
-    const crmLeads = await prisma.crmLead.findMany({
-      where: {
-        leadDate: {
-          gte: start,
-          lte: end,
+    const crmLeads = filterCrmLeadsByAccount(
+      await prisma.crmLead.findMany({
+        where: {
+          leadDate: {
+            gte: start,
+            lte: end,
+          },
         },
-        campaignId: accountId ? undefined : undefined, // simplify filters
-      }
-    });
+      }),
+      accountScope
+    );
 
     // Filter insights based on Content Mapping
     const filteredInsights = insights.filter(i => {

@@ -2,8 +2,31 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { seedDatabase } from '@/lib/seedData';
 import { cookies } from 'next/headers';
+import { requireAuth } from '@/lib/auth';
+import { isDemoResetEnabled } from '@/lib/demoReset';
 
-export async function POST() {
+const DEMO_RESET_DISABLED_MESSAGE =
+  'Reset Demo đã bị vô hiệu hóa (chỉ bật khi NODE_ENV khác production và ENABLE_DEMO_RESET=true).';
+
+// GET: Whether demo reset is available (used by the UI to show or hide the button)
+export async function GET(request: Request) {
+  const unauthorized = await requireAuth(request);
+  if (unauthorized) return unauthorized;
+  return NextResponse.json({ enabled: isDemoResetEnabled() });
+}
+
+export async function POST(request: Request) {
+  // Disabled endpoint is refused for everyone, before any other work
+  if (!isDemoResetEnabled()) {
+    return NextResponse.json(
+      { success: false, errorCode: 'DEMO_RESET_DISABLED', error: DEMO_RESET_DISABLED_MESSAGE },
+      { status: 403 }
+    );
+  }
+
+  const unauthorized = await requireAuth(request);
+  if (unauthorized) return unauthorized;
+
   try {
     // Audit log details
     let userId: string | null = null;

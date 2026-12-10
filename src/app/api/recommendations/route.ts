@@ -1,10 +1,14 @@
 import { NextResponse } from 'next/server';
+import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { generateRecommendationForObject, DEFAULT_BENCHMARK } from '@/lib/recommendations';
 import { cookies } from 'next/headers';
 
 // GET: List all recommendations
-export async function GET() {
+export async function GET(request: Request) {
+  const unauthorized = await requireAuth(request);
+  if (unauthorized) return unauthorized;
+
   try {
     const recommendations = await prisma.recommendation.findMany({
       orderBy: { date: 'desc' },
@@ -17,7 +21,10 @@ export async function GET() {
 }
 
 // POST: Trigger Recommendation Engine to generate alerts
-export async function POST() {
+export async function POST(request: Request) {
+  const unauthorized = await requireAuth(request);
+  if (unauthorized) return unauthorized;
+
   try {
     // 1. Fetch daily insights aggregated by Ad level in the last 30 days
     const defaultStart = new Date();

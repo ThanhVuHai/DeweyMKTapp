@@ -227,11 +227,12 @@ export function buildMorningBriefTestFixtures(): SyntheticMorningBriefScenario {
     })),
   ];
 
+  // Official monthly campus targets (grade = 'ALL', source = 'ALL').
   const kpiTargets: BriefKpiTargetInput[] = [
-    { campus: 'CG', grade: 'G6', source: 'LeadAds', targetQualifiedLeads: 20 },
-    { campus: 'THT', grade: 'G1', source: 'LeadAds', targetQualifiedLeads: 40 },
-    { campus: 'HP', grade: 'G10', source: 'LeadAds', targetQualifiedLeads: 30 },
-    { campus: 'OP', grade: 'G1', source: 'LeadAds', targetQualifiedLeads: 20 },
+    { campus: 'CG', grade: 'ALL', source: 'ALL', targetQualifiedLeads: 20 },
+    { campus: 'THT', grade: 'ALL', source: 'ALL', targetQualifiedLeads: 40 },
+    { campus: 'HP', grade: 'ALL', source: 'ALL', targetQualifiedLeads: 30 },
+    { campus: 'OP', grade: 'ALL', source: 'ALL', targetQualifiedLeads: 20 },
   ];
 
   const crmCoverageEvidence: BriefCrmCoverageEvidence[] = [

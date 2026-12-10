@@ -1,13 +1,25 @@
 import { NextResponse } from 'next/server';
+import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import {
+  adAccountWhere,
+  filterCrmLeadsByAccount,
+  readAccountFilterParam,
+  resolveAdAccountScope,
+  scopeMetaObjectIds,
+} from '@/lib/accountScope';
 import { calculateMetrics } from '@/lib/metrics';
 import type { Recommendation } from '@prisma/client';
 
 export async function GET(request: Request) {
+  const unauthorized = await requireAuth(request);
+  if (unauthorized) return unauthorized;
+
   try {
     const { searchParams } = new URL(request.url);
     const dateFromParam = searchParams.get('dateFrom');
     const dateToParam = searchParams.get('dateTo');
+    const accountScope = await resolveAdAccountScope(prisma, readAccountFilterParam(searchParams));
 
     // Default dates: last 30 days
     const now = new Date();
@@ -32,7 +44,7 @@ export async function GET(request: Request) {
 
     // 2. Fetch Daily Insights at AD level
     const insights = await prisma.insightsDaily.findMany({
-      where: { level: 'ad', date: { gte: start, lte: end } }
+      where: { level: 'ad', ...adAccountWhere(accountScope), date: { gte: start, lte: end } }
     });
 
     const adIds = Array.from(new Set(insights.map(i => i.adId)));
@@ -47,9 +59,12 @@ export async function GET(request: Request) {
     });
 
     // Fetch CRM Leads
-    const crmLeads = await prisma.crmLead.findMany({
-      where: { leadDate: { gte: start, lte: end } }
-    });
+    const crmLeads = filterCrmLeadsByAccount(
+      await prisma.crmLead.findMany({
+        where: { leadDate: { gte: start, lte: end } }
+      }),
+      accountScope
+    );
 
     // Join insights with ContentMapping for Segment Breakdown
     const campusGradeMap = new Map();
@@ -226,8 +241,13 @@ export async function GET(request: Request) {
     const budgetRemaining = Math.max(0, totalTargetBudget - totalSpend);
 
     // 6. Management Recommendations (Next Actions)
+    // Recommendations have no account column: scope by the accounts' campaign/adset/ad Meta IDs
+    const scopedObjectIds = scopeMetaObjectIds(accountScope);
     const recommendations = await prisma.recommendation.findMany({
-      where: { status: 'pending' },
+      where: {
+        status: 'pending',
+        ...(scopedObjectIds === null ? {} : { objectId: { in: scopedObjectIds } }),
+      },
       orderBy: { date: 'desc' },
       take: 5
     });

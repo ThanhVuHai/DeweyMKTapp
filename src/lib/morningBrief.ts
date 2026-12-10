@@ -1,3 +1,10 @@
+import {
+  formatGradeLabel,
+  mergeAndSortGrades,
+  resolveScopedKpiTargets,
+  summarizeCampusKpiAllocation,
+} from './kpiScope';
+
 export const BRIEF_CAMPUSES = ['CG', 'THT', 'HP', 'OP'] as const;
 export type BriefCampusCode = (typeof BRIEF_CAMPUSES)[number];
 
@@ -64,6 +71,7 @@ export interface BriefKpiTargetInput {
   campus: string;
   grade: string;
   source: string;
+  targetLeads?: number;
   targetQualifiedLeads: number;
 }
 
@@ -87,6 +95,24 @@ export interface QlCreationBreakdown {
   unknownCreationMonthLabel: string;
 }
 
+export interface GradeAllocationProgressRow {
+  /** 'allocated' = one grade with its own allocation; 'remaining' = every other grade (incl. no grade). */
+  kind: 'allocated' | 'remaining';
+  label: string;
+  grades: string[];
+  /** Null for the remaining row when the campus has no official target. */
+  targetLeads: number | null;
+  targetQualifiedLeads: number | null;
+  /** Null when CRM coverage is not confirmed (never substituted with 0). */
+  leads: number | null;
+  qualifiedLeads: number | null;
+}
+
+export interface GradeAllocationProgress {
+  rows: GradeAllocationProgressRow[];
+  overAllocated: boolean;
+}
+
 export interface CampusBriefItem {
   campus: BriefCampusCode;
   campusName: string;
@@ -102,9 +128,18 @@ export interface CampusBriefItem {
   qualifiedLeads: number | null;
   cohortQualifiedLeads: number | null;
   qlBreakdown: QlCreationBreakdown;
+  kpiTargetLeads: number;
+  hasLeadTarget: boolean;
+  leadsGap: number | null;
+  leadsAchievementRate: number | null;
+  missingLeadTargetLabel?: string;
   kpiTargetQL: number;
+  hasQlTarget: boolean;
   qlGap: number | null;
   achievementRate: number | null;
+  missingQlTargetLabel?: string;
+  /** Progress per grade allocation + remaining grades; null when filtered by grade/source or no allocations. */
+  gradeAllocationProgress: GradeAllocationProgress | null;
   leadToQlRate: number | null;
   leadToQlBasis: string;
   cpl: number | null;
@@ -208,9 +243,18 @@ export interface MorningBriefDiagnosisResult {
     leadToQlBasis: string;
     cpl: number | null;
     cpql: number | null;
+    gradeFilter?: string;
+    kpiTargetLeads: number;
+    hasLeadTarget: boolean;
+    leadsGap: number | null;
+    leadsAchievementRate: number | null;
     kpiTargetQL: number;
+    hasQlTarget: boolean;
     qlGap: number | null;
     qlAchievementRate: number | null;
+    monthElapsedPct: number;
+    expectedPacingPct: number;
+    pacingNote: string;
     qlForecast: number | null;
     forecastNote: string;
   };
@@ -298,12 +342,27 @@ export function resolveCrmCoverage(params: {
   start: Date;
   end: Date;
   accountId?: string;
+  /**
+   * Several selected accounts (internal AdAccount IDs). Coverage is 'confirmed' only when it is
+   * confirmed for every account; any 'unknown' account makes the result 'unknown', else 'partial'.
+   * Evidence for one account is never treated as coverage for another.
+   */
+  accountIds?: string[];
   sourceFilter?: string;
 }): CrmCoverage {
-  const { evidenceList, campus, start, end, accountId, sourceFilter } = params;
+  const { evidenceList, campus, start, end, accountId, accountIds, sourceFilter } = params;
+  if (accountIds && accountIds.length > 1) {
+    const perAccount = accountIds.map(id =>
+      resolveCrmCoverage({ evidenceList, campus, start, end, accountId: id, sourceFilter })
+    );
+    if (perAccount.some(c => c === 'unknown')) return 'unknown';
+    if (perAccount.every(c => c === 'confirmed')) return 'confirmed';
+    return 'partial';
+  }
+  const singleAccountId = accountIds && accountIds.length === 1 ? accountIds[0] : accountId;
   const matching = evidenceList.filter((ev) => {
     if (ev.campus !== campus) return false;
-    if (accountId && ev.adAccountId && ev.adAccountId !== accountId) return false;
+    if (singleAccountId && ev.adAccountId && ev.adAccountId !== singleAccountId) return false;
     if (sourceFilter && ev.source && ev.source !== sourceFilter) return false;
     return ev.dateFrom.getTime() <= start.getTime() && ev.dateTo.getTime() >= end.getTime();
   });
@@ -489,6 +548,8 @@ export interface ComputeMorningBriefParams {
   kpiTargets: BriefKpiTargetInput[];
   crmCoverageEvidence?: BriefCrmCoverageEvidence[];
   accountId?: string;
+  /** Internal AdAccount IDs when several accounts are selected (multi-select filter). */
+  accountIds?: string[];
   campusFilter?: string;
   gradeFilter?: string;
   sourceFilter?: string;
@@ -512,6 +573,7 @@ export function computeMorningBriefDiagnosis(params: ComputeMorningBriefParams):
     kpiTargets,
     crmCoverageEvidence = [],
     accountId,
+    accountIds,
     campusFilter,
     gradeFilter,
     sourceFilter,
@@ -605,17 +667,27 @@ export function computeMorningBriefDiagnosis(params: ComputeMorningBriefParams):
   const cpm = safeDivide(spend, impressions) * 1000;
   const metaCpl = safeCost(spend, metaLeads);
 
-  const filteredKpis = kpiTargets.filter(k => {
-    if (campusFilter && k.campus !== campusFilter) return false;
-    if (gradeFilter && k.grade !== gradeFilter) return false;
-    if (sourceFilter && k.source !== sourceFilter) return false;
-    return true;
+  const normalizedKpis = kpiTargets.map(k => ({
+    ...k,
+    targetLeads: k.targetLeads ?? 0,
+  }));
+  const summaryKpi = resolveScopedKpiTargets({
+    kpiTargets: normalizedKpis,
+    campus: campusFilter,
+    gradeFilter,
+    sourceFilter,
   });
-  const kpiTargetQL = filteredKpis.reduce((sum, k) => sum + k.targetQualifiedLeads, 0);
+  const kpiTargetLeads = summaryKpi.targetLeads;
+  const hasLeadTarget = summaryKpi.hasLeadTarget;
+  const kpiTargetQL = summaryKpi.targetQualifiedLeads;
+  const hasQlTarget = summaryKpi.hasQlTarget;
 
   const currentDay = end.getDate();
   const daysInMonth = new Date(end.getFullYear(), end.getMonth() + 1, 0).getDate();
+  const monthElapsedPct = safeRate(currentDay, daysInMonth);
   const pacingRatio = (currentDay / daysInMonth) * 0.85;
+  const expectedPacingPct = pacingRatio * 100;
+  const pacingNote = `Ngày ${currentDay}/${daysInMonth} (${monthElapsedPct.toFixed(1)}% tháng · ngưỡng pacing ${(pacingRatio * 100).toFixed(1)}%)`;
 
   // Build Campus Brief for CG, THT, HP, OP (or filtered campus)
   const campusesToBuild: BriefCampusCode[] = campusFilter
@@ -644,13 +716,30 @@ export function computeMorningBriefDiagnosis(params: ComputeMorningBriefParams):
       start,
       end,
       accountId,
+      accountIds,
       sourceFilter,
     });
 
-    const campKpiTargetQL = kpiTargets
-      .filter(k => k.campus === campusCode)
-      .filter(k => (!gradeFilter || k.grade === gradeFilter) && (!sourceFilter || k.source === sourceFilter))
-      .reduce((sum, k) => sum + k.targetQualifiedLeads, 0);
+    const campKpi = resolveScopedKpiTargets({
+      kpiTargets: normalizedKpis,
+      campus: campusCode,
+      gradeFilter,
+      sourceFilter,
+    });
+    const campKpiTargetLeads = campKpi.targetLeads;
+    const campHasLeadTarget = campKpi.hasLeadTarget;
+    const campKpiTargetQL = campKpi.targetQualifiedLeads;
+    const campHasQlTarget = campKpi.hasQlTarget;
+    const missingLeadTargetLabel = !campHasLeadTarget
+      ? gradeFilter
+        ? 'Chưa đặt KPI khối'
+        : 'Chưa đặt KPI'
+      : undefined;
+    const missingQlTargetLabel = !campHasQlTarget
+      ? gradeFilter
+        ? 'Chưa đặt KPI khối'
+        : 'Chưa đặt KPI'
+      : undefined;
 
     const campCrmLeads = crmCoverage === 'confirmed' ? campCreatedCrm.length : null;
     const campQl = crmCoverage === 'confirmed' ? campQualifiedCrm.length : null;
@@ -661,16 +750,61 @@ export function computeMorningBriefDiagnosis(params: ComputeMorningBriefParams):
       end,
       confirmed: crmCoverage === 'confirmed',
     });
+    // Grade allocation progress: allocated grades + "remaining grades" sharing the unallocated target.
+    // Actuals are partitioned from the same campus lists, so the rows always add up to the campus total.
+    let gradeAllocationProgress: GradeAllocationProgress | null = null;
+    if (!gradeFilter && !sourceFilter) {
+      const allocationSummary = summarizeCampusKpiAllocation({
+        kpiTargets: normalizedKpis,
+        campus: campusCode,
+        allGrades: mergeAndSortGrades([
+          ...campCreatedCrm.map(l => l.grade),
+          ...campQualifiedCrm.map(l => l.grade),
+        ]),
+      });
+      if (allocationSummary.allocations.length > 0) {
+        const confirmed = crmCoverage === 'confirmed';
+        const gradeKey = (g?: string | null) => (g ?? '').trim().toUpperCase();
+        const allocatedKeys = new Set(allocationSummary.allocations.map(a => gradeKey(a.grade)));
+        const countIn = (list: BriefCrmLeadInput[], match: (key: string) => boolean) =>
+          confirmed ? list.filter(l => match(gradeKey(l.grade))).length : null;
+
+        const rows: GradeAllocationProgressRow[] = allocationSummary.allocations.map(a => ({
+          kind: 'allocated',
+          label: formatGradeLabel(a.grade),
+          grades: [a.grade],
+          targetLeads: a.targetLeads,
+          targetQualifiedLeads: a.targetQualifiedLeads,
+          leads: countIn(campCreatedCrm, k => k === gradeKey(a.grade)),
+          qualifiedLeads: countIn(campQualifiedCrm, k => k === gradeKey(a.grade)),
+        }));
+        rows.push({
+          kind: 'remaining',
+          label: 'Các khối còn lại',
+          grades: allocationSummary.remainingGrades,
+          targetLeads: allocationSummary.unallocatedLeads,
+          targetQualifiedLeads: allocationSummary.unallocatedQualifiedLeads,
+          leads: countIn(campCreatedCrm, k => !allocatedKeys.has(k)),
+          qualifiedLeads: countIn(campQualifiedCrm, k => !allocatedKeys.has(k)),
+        });
+        gradeAllocationProgress = { rows, overAllocated: allocationSummary.overAllocated };
+      }
+    }
+
     const campCpl = campCrmLeads !== null ? safeCost(campSpend, campCrmLeads) : null;
     const campCpql = campQl !== null ? safeCost(campSpend, campQl) : null;
     const campLeadToQlRate =
       campCohortQl !== null && campCrmLeads !== null && campCrmLeads > 0
         ? safeRate(campCohortQl, campCrmLeads)
         : null;
+    const campLeadsGap =
+      campCrmLeads !== null && campHasLeadTarget ? Math.max(campKpiTargetLeads - campCrmLeads, 0) : null;
+    const campLeadsAchievementRate =
+      campCrmLeads !== null && campHasLeadTarget ? safeRate(campCrmLeads, campKpiTargetLeads) : null;
     const campQlGap =
-      campQl !== null && campKpiTargetQL > 0 ? Math.max(campKpiTargetQL - campQl, 0) : null;
+      campQl !== null && campHasQlTarget ? Math.max(campKpiTargetQL - campQl, 0) : null;
     const campAchievementRate =
-      campQl !== null && campKpiTargetQL > 0 ? safeRate(campQl, campKpiTargetQL) : null;
+      campQl !== null && campHasQlTarget ? safeRate(campQl, campKpiTargetQL) : null;
 
     const leadToQlBasis = formatCohortLeadToQlBasis({
       cohortQl: campCohortQl,
@@ -709,8 +843,10 @@ export function computeMorningBriefDiagnosis(params: ComputeMorningBriefParams):
       }
     } else {
       status = 'no_target';
-      statusLabel = 'Chưa đặt KPI';
-      nextAction = `Thiết lập KPI QL tháng cho ${campusCode}: CRM xác nhận ${campCrmLeads ?? 'N/A'} Leads và ${campQl ?? 'N/A'} QL (Spend ${formatVndCompact(campSpend)}).`;
+      statusLabel = gradeFilter ? 'Chưa đặt KPI khối' : 'Chưa đặt KPI';
+      nextAction = gradeFilter
+        ? `Chưa đặt KPI khối ${gradeFilter} cho ${campusCode}: CRM xác nhận ${campCrmLeads ?? 'N/A'} Leads và ${campQl ?? 'N/A'} QL (Spend ${formatVndCompact(campSpend)}).`
+        : `Thiết lập KPI QL tháng cho ${campusCode}: CRM xác nhận ${campCrmLeads ?? 'N/A'} Leads và ${campQl ?? 'N/A'} QL (Spend ${formatVndCompact(campSpend)}).`;
     }
 
     const evidenceSummary =
@@ -719,8 +855,8 @@ export function computeMorningBriefDiagnosis(params: ComputeMorningBriefParams):
         : crmCoverage === 'partial'
           ? `${campCrmCount} CRM rows (partial) · Meta (nền tảng): ${campMetaLeads} · CPQL: N/A`
           : campKpiTargetQL > 0
-            ? `${campQl ?? 0}/${campKpiTargetQL} QL · ${campCrmLeads ?? 0} CRM Leads · CPQL ${formatVndCompact(campCpql)}`
-            : `${campQl ?? 0} QL (Chưa đặt KPI) · ${campCrmLeads ?? 0} CRM Leads · CPQL ${formatVndCompact(campCpql)}`;
+            ? `${campQl ?? 0}/${campKpiTargetQL} QL · ${campCrmLeads ?? 0}${campHasLeadTarget ? `/${campKpiTargetLeads}` : ''} Leads · CPQL ${formatVndCompact(campCpql)}`
+            : `${campQl ?? 0} QL (${missingQlTargetLabel || 'Chưa đặt KPI'}) · ${campCrmLeads ?? 0} CRM Leads · CPQL ${formatVndCompact(campCpql)}`;
 
     return {
       campus: campusCode,
@@ -737,9 +873,17 @@ export function computeMorningBriefDiagnosis(params: ComputeMorningBriefParams):
       qualifiedLeads: campQl,
       cohortQualifiedLeads: campCohortQl,
       qlBreakdown: campQlBreakdown,
+      kpiTargetLeads: campKpiTargetLeads,
+      hasLeadTarget: campHasLeadTarget,
+      leadsGap: campLeadsGap,
+      leadsAchievementRate: campLeadsAchievementRate,
+      missingLeadTargetLabel,
       kpiTargetQL: campKpiTargetQL,
+      hasQlTarget: campHasQlTarget,
       qlGap: campQlGap,
       achievementRate: campAchievementRate,
+      missingQlTargetLabel,
+      gradeAllocationProgress,
       leadToQlRate: campLeadToQlRate,
       leadToQlBasis,
       cpl: campCpl,
@@ -834,10 +978,14 @@ export function computeMorningBriefDiagnosis(params: ComputeMorningBriefParams):
     isOverallConfirmed && leads !== null ? safeCost(spend, leads) : null;
   const cpql: number | null =
     isOverallConfirmed && qualifiedLeads !== null ? safeCost(spend, qualifiedLeads) : null;
+  const leadsGap: number | null =
+    isOverallConfirmed && leads !== null && hasLeadTarget ? Math.max(kpiTargetLeads - leads, 0) : null;
+  const leadsAchievementRate: number | null =
+    isOverallConfirmed && leads !== null && hasLeadTarget ? safeRate(leads, kpiTargetLeads) : null;
   const qlGap: number | null =
-    isOverallConfirmed && qualifiedLeads !== null ? Math.max(kpiTargetQL - qualifiedLeads, 0) : null;
+    isOverallConfirmed && qualifiedLeads !== null && hasQlTarget ? Math.max(kpiTargetQL - qualifiedLeads, 0) : null;
   const qlAchievementRate: number | null =
-    isOverallConfirmed && qualifiedLeads !== null ? safeRate(qualifiedLeads, kpiTargetQL) : null;
+    isOverallConfirmed && qualifiedLeads !== null && hasQlTarget ? safeRate(qualifiedLeads, kpiTargetQL) : null;
 
   let qlForecast: number | null = null;
   let forecastNote = '';
@@ -947,6 +1095,7 @@ export function computeMorningBriefDiagnosis(params: ComputeMorningBriefParams):
       start,
       end,
       accountId,
+      accountIds,
       sourceFilter: seg.source !== 'unattributed' ? seg.source : sourceFilter,
     });
     const segLeads = segCoverage === 'confirmed' ? seg.crmLeadCount : null;
@@ -1527,9 +1676,18 @@ export function computeMorningBriefDiagnosis(params: ComputeMorningBriefParams):
       leadToQlBasis,
       cpl,
       cpql,
+      gradeFilter,
+      kpiTargetLeads,
+      hasLeadTarget,
+      leadsGap,
+      leadsAchievementRate,
       kpiTargetQL,
+      hasQlTarget,
       qlGap,
       qlAchievementRate,
+      monthElapsedPct,
+      expectedPacingPct,
+      pacingNote,
       qlForecast,
       forecastNote,
     },

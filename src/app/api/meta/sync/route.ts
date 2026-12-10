@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import crypto from 'crypto';
 import { prisma } from '@/lib/db';
 import { verifyAuth } from '@/lib/auth';
-import { MetaSyncEngine, ENABLED_ACCOUNTS_FOR_SYNC, normalizeSyncDate } from '@/lib/sync/metaSyncEngine';
+import { MetaSyncEngine, getAccountSyncEligibility, normalizeSyncDate } from '@/lib/sync/metaSyncEngine';
 import { normalizeAdAccountId, MetaApiError } from '@/lib/meta';
 import { Logger } from '@/lib/logger';
 import { recordUserAction } from '@/lib/audit';
@@ -48,11 +48,25 @@ export async function POST(request: Request) {
       parentJobId,
     } = body;
 
-    const targetAccountId = adAccountId ? normalizeAdAccountId(adAccountId) : 'act_1380498158917028';
+    if (!adAccountId || typeof adAccountId !== 'string' || !adAccountId.trim()) {
+      return NextResponse.json(
+        {
+          success: false,
+          errorCode: 'ACCOUNT_REQUIRED',
+          stage: 'validation',
+          httpStatus: 400,
+          error: 'Thiếu adAccountId: hãy chọn tài khoản quảng cáo cần đồng bộ.',
+          correlationId,
+        },
+        { status: 400 }
+      );
+    }
+    const targetAccountId = normalizeAdAccountId(adAccountId);
 
-    // 3. Verify Account Whitelist Scope
-    if (!ENABLED_ACCOUNTS_FOR_SYNC.includes(targetAccountId)) {
-      await Logger.warn('SYSTEM', 'AccountScopeRejected', `Tài khoản ${targetAccountId} nằm ngoài danh sách cấp phép.`, {
+    // 3. Verify account eligibility (registered + ACTIVE). Replaces the Stage 1A single-account whitelist.
+    const eligibility = await getAccountSyncEligibility(targetAccountId);
+    if (!eligibility.allowed) {
+      await Logger.warn('SYSTEM', 'AccountScopeRejected', eligibility.reason || `Tài khoản ${targetAccountId} không đủ điều kiện đồng bộ.`, {
         correlationId,
         adAccountId: targetAccountId,
       }, { actor: actorEmail });
@@ -60,10 +74,10 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           success: false,
-          errorCode: 'ACCOUNT_NOT_ENABLED',
+          errorCode: eligibility.code === 'ACCOUNT_NOT_ACTIVE' ? 'ACCOUNT_NOT_ACTIVE' : 'ACCOUNT_NOT_ENABLED',
           stage: 'validation',
           httpStatus: 400,
-          error: `Tài khoản ${targetAccountId} chưa được cấp phép đồng bộ. Trong giai đoạn này chỉ tài khoản GIS Hà Nội (act_1380498158917028) được kích hoạt.`,
+          error: eligibility.reason,
           correlationId,
         },
         { status: 400 }

@@ -78,6 +78,14 @@ interface FeedbackState {
 
 export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, onResumeJob }: ConnectionTabProps) {
   const [connections, setConnections] = React.useState<MetaConnectionItem[]>([]);
+  // All ad accounts linked to any connection (DEW-102: no hardcoded single account)
+  const linkedAccounts = React.useMemo(() => {
+    const map = new Map<string, AdAccountItem>();
+    connections.forEach(conn => conn.adAccounts?.forEach(acc => map.set(acc.accountId, acc)));
+    return Array.from(map.values());
+  }, [connections]);
+  const [healthAccountId, setHealthAccountId] = React.useState('');
+  const effectiveHealthAccountId = healthAccountId || linkedAccounts[0]?.accountId || '';
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState<string | null>(null);
 
@@ -264,7 +272,8 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
       const res = await fetch('/api/meta/sync/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ adAccountId: 'act_1380498158917028' }),
+        // No adAccountId: recover stale locks for every account
+        body: JSON.stringify({}),
       });
       const data = await res.json();
       if (data.success) {
@@ -326,7 +335,8 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
     error?: string;
   }
 
-  const [reconcileAccountId, setReconcileAccountId] = React.useState('act_1380498158917028');
+  const [reconcileAccountId, setReconcileAccountId] = React.useState('');
+  const effectiveReconcileAccountId = reconcileAccountId || linkedAccounts[0]?.accountId || '';
   const [reconcileDateFrom, setReconcileDateFrom] = React.useState('2026-10-01');
   const [reconcileDateTo, setReconcileDateTo] = React.useState('2026-10-31');
   const [reconciling, setReconciling] = React.useState(false);
@@ -341,7 +351,7 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          adAccountId: reconcileAccountId,
+          adAccountId: effectiveReconcileAccountId,
           dateFrom: reconcileDateFrom,
           dateTo: reconcileDateTo,
         }),
@@ -427,11 +437,12 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
   const [healthError, setHealthError] = React.useState<string | null>(null);
 
   const fetchHealthData = React.useCallback(async () => {
+    if (!effectiveHealthAccountId) return;
     setLoadingHealth(true);
     setHealthError(null);
     try {
       const res = await fetch(
-        `/api/meta/data-health?adAccountId=act_1380498158917028&dateFrom=${healthDateFrom}&dateTo=${healthDateTo}`
+        `/api/meta/data-health?adAccountId=${encodeURIComponent(effectiveHealthAccountId)}&dateFrom=${healthDateFrom}&dateTo=${healthDateTo}`
       );
       const data = await res.json();
       if (data.success) {
@@ -451,7 +462,7 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
     } finally {
       setLoadingHealth(false);
     }
-  }, [healthDateFrom, healthDateTo]);
+  }, [effectiveHealthAccountId, healthDateFrom, healthDateTo]);
 
   React.useEffect(() => {
     fetchHealthData();
@@ -1620,11 +1631,16 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
               Tài khoản Quảng cáo
             </label>
             <select
-              value={reconcileAccountId}
+              value={effectiveReconcileAccountId}
               onChange={e => setReconcileAccountId(e.target.value)}
               className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
             >
-              <option value="act_1380498158917028">GIS Hà Nội (act_1380498158917028)</option>
+              {linkedAccounts.length === 0 && <option value="">Chưa có tài khoản liên kết</option>}
+              {linkedAccounts.map(acc => (
+                <option key={acc.accountId} value={acc.accountId}>
+                  {acc.accountName} ({acc.accountId})
+                </option>
+              ))}
             </select>
           </div>
 
@@ -1934,11 +1950,16 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
               Tài khoản Quảng cáo
             </label>
             <select
-              value="act_1380498158917028"
-              disabled
-              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200"
+              value={effectiveHealthAccountId}
+              onChange={e => setHealthAccountId(e.target.value)}
+              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
             >
-              <option value="act_1380498158917028">GIS Hà Nội (act_1380498158917028)</option>
+              {linkedAccounts.length === 0 && <option value="">Chưa có tài khoản liên kết</option>}
+              {linkedAccounts.map(acc => (
+                <option key={acc.accountId} value={acc.accountId}>
+                  {acc.accountName} ({acc.accountId})
+                </option>
+              ))}
             </select>
           </div>
 

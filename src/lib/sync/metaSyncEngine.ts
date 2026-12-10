@@ -22,6 +22,11 @@ export interface SyncOptions {
   parentJobId?: string;     // Task 2.4: Traceable parent job across continuation sessions
   correlationId?: string;
   actor?: string;
+  /**
+   * Absolute epoch ms by which this call must stop safely. Used when several accounts share
+   * one serverless invocation (cron); the effective budget is min(own budget, deadlineAt).
+   */
+  deadlineAt?: number;
 }
 
 export interface DailyChunkResult {
@@ -89,8 +94,55 @@ export interface StaleJobRecoveryResult {
   recoveredJobIds: string[];
 }
 
-// Allowed accounts during initial testing (Strict scope control)
-export const ENABLED_ACCOUNTS_FOR_SYNC = ['act_1380498158917028', '1380498158917028'];
+// Account sync eligibility (DEW-102: replaces the Stage 1A hardcoded single-account whitelist).
+// An account may be synced only when it is already registered in AdAccount under the
+// connection being used and its Meta status is ACTIVE. Unknown accounts are never auto-created
+// through a sync request.
+export interface AccountSyncEligibility {
+  allowed: boolean;
+  reason?: string;
+  code?: 'ACCOUNT_NOT_REGISTERED' | 'ACCOUNT_CONNECTION_MISMATCH' | 'ACCOUNT_NOT_ACTIVE';
+}
+
+export function evaluateAccountSyncEligibility(
+  record: { metaConnectionId: string; status: string | null } | null,
+  normalizedAccountId: string,
+  connectionId?: string
+): AccountSyncEligibility {
+  if (!record) {
+    return {
+      allowed: false,
+      code: 'ACCOUNT_NOT_REGISTERED',
+      reason: `Tài khoản ${normalizedAccountId} chưa được liên kết trong hệ thống. Hãy thêm tài khoản vào kết nối Meta trước khi đồng bộ.`,
+    };
+  }
+  if (connectionId && record.metaConnectionId !== connectionId) {
+    return {
+      allowed: false,
+      code: 'ACCOUNT_CONNECTION_MISMATCH',
+      reason: `Tài khoản ${normalizedAccountId} không thuộc kết nối Meta đang dùng để đồng bộ.`,
+    };
+  }
+  if ((record.status || '').toUpperCase() !== 'ACTIVE') {
+    return {
+      allowed: false,
+      code: 'ACCOUNT_NOT_ACTIVE',
+      reason: `Tài khoản ${normalizedAccountId} không ở trạng thái ACTIVE (hiện tại: ${record.status || 'N/A'}). Bỏ qua đồng bộ.`,
+    };
+  }
+  return { allowed: true };
+}
+
+export async function getAccountSyncEligibility(
+  normalizedAccountId: string,
+  connectionId?: string
+): Promise<AccountSyncEligibility> {
+  const record = await prisma.adAccount.findUnique({
+    where: { accountId: normalizedAccountId },
+    select: { metaConnectionId: true, status: true },
+  });
+  return evaluateAccountSyncEligibility(record, normalizedAccountId, connectionId);
+}
 
 // Bounded lease for Serverless Execution (330 seconds).
 // Matches 300s maxDuration with safe 30s buffer.
@@ -246,6 +298,11 @@ export class MetaSyncEngine {
     options: SyncOptions
   ): Promise<SyncResult> {
     const startTime = Date.now();
+    // Remaining execution budget: own function budget, capped by a shared deadline (multi-account cron)
+    const remainingBudgetMs = () => {
+      const own = FUNCTION_TIMEOUT_MS - (Date.now() - startTime);
+      return options.deadlineAt !== undefined ? Math.min(own, options.deadlineAt - Date.now()) : own;
+    };
     const timings: Record<string, number> = {};
     const normalizedAccountId = normalizeAdAccountId(options.adAccountId);
     const jobType = options.jobType || 'manual_sync';
@@ -276,22 +333,6 @@ export class MetaSyncEngine {
       ctx,
       { stage: 'preflight_verification', actor }
     );
-
-    // 1. Strict Scope Enforcement
-    const isAllowed = ENABLED_ACCOUNTS_FOR_SYNC.includes(normalizedAccountId);
-    if (!isAllowed) {
-      await Logger.warn(
-        'SYSTEM',
-        'PreflightVerificationFailed',
-        `Tài khoản ${normalizedAccountId} không thuộc danh sách được phép đồng bộ.`,
-        ctx,
-        { stage: 'preflight_verification', actor }
-      );
-      throw new Error(
-        `Tài khoản ${normalizedAccountId} chưa được bật tính năng đồng bộ tự động. ` +
-        `Trong giai đoạn nghiệm thu Stage 1A/Task 2, chỉ tài khoản GIS Hà Nội (act_1380498158917028) được phép đồng bộ.`
-      );
-    }
 
     // 2. Database Isolation Guard (Safety First: Never write to Production during Preview testing)
     if (process.env.NODE_ENV !== 'test') {
@@ -362,6 +403,20 @@ export class MetaSyncEngine {
         `(Job ID: ${activeRunningJob.id.slice(0, 8)}, đã chạy ${elapsedSec}s). ` +
         `Vui lòng chờ khoảng ${remainingSec}s để tiến trình hoàn tất hoặc tự động giải phóng lock.`
       );
+    }
+
+    // 4b. Account eligibility (registered under this connection and ACTIVE).
+    // Checked before any SyncJob is created or any Meta API call is made.
+    const eligibility = await getAccountSyncEligibility(normalizedAccountId, connection.id);
+    if (!eligibility.allowed) {
+      await Logger.warn(
+        'SYSTEM',
+        'PreflightVerificationFailed',
+        eligibility.reason || `Tài khoản ${normalizedAccountId} không đủ điều kiện đồng bộ.`,
+        ctx,
+        { stage: 'preflight_verification', actor, metadata: { code: eligibility.code } }
+      );
+      throw new Error(eligibility.reason);
     }
     timings['lockAcquisitionMs'] = Date.now() - tLockStart;
 
@@ -555,9 +610,10 @@ export class MetaSyncEngine {
         const currentDate = datesToProcess[chunkIdx];
         const chunkStartTime = Date.now();
         const currentElapsedMs = chunkStartTime - startTime;
+        const budgetLeftMs = remainingBudgetMs();
 
         // A. Execution Budget Safety Check (Stop safely when remaining budget < 25s)
-        if (FUNCTION_TIMEOUT_MS - currentElapsedMs < SAFETY_BUDGET_REMAINING_MS) {
+        if (budgetLeftMs < SAFETY_BUDGET_REMAINING_MS) {
           const remaining = datesToProcess.slice(chunkIdx);
           for (const unDate of remaining) {
             unprocessedDates.push(unDate);
@@ -581,7 +637,7 @@ export class MetaSyncEngine {
           await Logger.warn(
             'SYNC_ENGINE',
             'ExecutionBudgetExceeded',
-            `Dừng xử lý an toàn: Quỹ thời gian còn lại (${Math.round((FUNCTION_TIMEOUT_MS - currentElapsedMs) / 1000)}s) ` +
+            `Dừng xử lý an toàn: Quỹ thời gian còn lại (${Math.round(budgetLeftMs / 1000)}s) ` +
             `nhỏ hơn ngưỡng an toàn (${Math.round(SAFETY_BUDGET_REMAINING_MS / 1000)}s). Bỏ qua ${remaining.length} ngày chưa xử lý: ${remaining.join(', ')}`,
             ctx,
             {
@@ -653,7 +709,7 @@ export class MetaSyncEngine {
               limit: 100,
               maxPages: options.maxPages || 100,
               retryOptions: {
-                remainingBudgetMs: () => FUNCTION_TIMEOUT_MS - (Date.now() - startTime),
+                remainingBudgetMs,
                 maxRetryBudgetMs: 45 * 1000,
                 onRetry: (attempt, err, delayMs, retryCtx) => {
                   chunkRetryCount++;

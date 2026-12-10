@@ -1,14 +1,19 @@
 import { NextResponse } from 'next/server';
+import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import { adAccountWhere, readAccountFilterParam, resolveAdAccountScope } from '@/lib/accountScope';
 import { calculateMetrics, safeDivide } from '@/lib/metrics';
 import { generateRecommendationForObject, DEFAULT_BENCHMARK } from '@/lib/recommendations';
 
 export async function GET(request: Request) {
+  const unauthorized = await requireAuth(request);
+  if (unauthorized) return unauthorized;
+
   try {
     const { searchParams } = new URL(request.url);
     const rawLevel = searchParams.get('level') || 'campaign'; // campaign, adset, ad
     const level: 'campaign' | 'adset' | 'ad' = (rawLevel === 'adset' || rawLevel === 'ad') ? rawLevel : 'campaign';
-    const accountId = searchParams.get('accountId') || undefined;
+    const accountFilter = readAccountFilterParam(searchParams);
     const dateFromParam = searchParams.get('dateFrom');
     const dateToParam = searchParams.get('dateTo');
     const campusFilter = searchParams.get('campus') || undefined;
@@ -26,11 +31,14 @@ export async function GET(request: Request) {
     start.setHours(0, 0, 0, 0);
     end.setHours(23, 59, 59, 999);
 
+    // Resolve the account filter (Meta act_... ID or internal UUID) to the internal AdAccount.id
+    const accountScope = await resolveAdAccountScope(prisma, accountFilter);
+
     // 1. Fetch daily insights for specified level
     const insights = await prisma.insightsDaily.findMany({
       where: {
         level,
-        adAccountId: accountId,
+        ...adAccountWhere(accountScope),
         date: {
           gte: start,
           lte: end,

@@ -6,6 +6,7 @@ import { formatVND, formatPercent, formatVNDFull } from '@/lib/metrics';
 
 interface ExecutiveTabProps {
   filters: {
+    accountIds?: string; // comma-separated Meta account IDs; empty = all accounts
     dateFrom: string;
     dateTo: string;
   };
@@ -82,6 +83,7 @@ export default function ExecutiveTab({ filters, currentRole, triggerRefresh, onR
           dateFrom: filters.dateFrom,
           dateTo: filters.dateTo,
         });
+        if (filters.accountIds) queryParams.set('accountIds', filters.accountIds);
 
         const res = await fetch(`/api/dashboard/executive?${queryParams.toString()}`);
         const result = (await res.json()) as ExecutiveData & { error?: string };
