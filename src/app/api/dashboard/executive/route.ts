@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import { CAMPUS_SCOPE_GRADE, resolveScopedKpiTargets } from '@/lib/kpiScope';
 import {
   adAccountWhere,
   filterCrmLeadsByAccount,
@@ -20,6 +21,7 @@ export async function GET(request: Request) {
     const dateFromParam = searchParams.get('dateFrom');
     const dateToParam = searchParams.get('dateTo');
     const accountScope = await resolveAdAccountScope(prisma, readAccountFilterParam(searchParams));
+    const gradeFilter = searchParams.get('grade')?.trim() || undefined;
 
     // Default dates: last 30 days
     const now = new Date();
@@ -37,10 +39,18 @@ export async function GET(request: Request) {
     const daysPassed = end.getDate();
     const remainingDays = Math.max(1, daysInMonth - daysPassed);
 
-    // 1. Fetch KPI Targets
+    // 1. Fetch KPI Targets (DEW-203): campus-wide view reads only grade = 'ALL'
+    // (official campus targets); a grade filter reads only that grade. Campus and
+    // grade-allocation rows are never summed together.
     const kpiTargets = await prisma.kpiTarget.findMany({
-      where: { month: currentMonth, year: currentYear }
+      where: {
+        month: currentMonth,
+        year: currentYear,
+        grade: { equals: gradeFilter ?? CAMPUS_SCOPE_GRADE, mode: 'insensitive' },
+      },
     });
+    const scopedKpi = resolveScopedKpiTargets({ kpiTargets, gradeFilter });
+    const segmentGrade = gradeFilter ?? CAMPUS_SCOPE_GRADE;
 
     // 2. Fetch Daily Insights at AD level
     const insights = await prisma.insightsDaily.findMany({
@@ -69,34 +79,46 @@ export async function GET(request: Request) {
     // Join insights with ContentMapping for Segment Breakdown
     const campusGradeMap = new Map();
     
-    // Initialize map from KPI targets to ensure all segments show
-    kpiTargets.forEach(k => {
-      const key = `${k.campus}_${k.grade}`;
-      if (!campusGradeMap.has(key)) {
-        campusGradeMap.set(key, {
-          campus: k.campus,
-          grade: k.grade,
-          spend: 0,
-          leads: 0,
-          qualifiedLeads: 0,
-          wlLeads: 0,
-          targetLeads: k.targetLeads,
-          targetQL: k.targetQualifiedLeads,
-          targetWL: k.targetWl,
-          monthlyBudget: k.monthlyBudget,
-        });
+    // One segment per campus at the requested scope (campus-wide 'ALL' or the
+    // filtered grade). Targets come from the scoped resolution only.
+    scopedKpi.matchedTargets.forEach(k => {
+      const key = `${k.campus}_${segmentGrade}`;
+      const existing = campusGradeMap.get(key);
+      if (existing) {
+        // Legacy per-source rows of the same scope are summed (never mixed with other grades).
+        existing.targetLeads += k.targetLeads;
+        existing.targetQL += k.targetQualifiedLeads;
+        existing.targetWL += k.targetWl;
+        existing.monthlyBudget += k.monthlyBudget;
+        return;
       }
+      campusGradeMap.set(key, {
+        campus: k.campus,
+        grade: segmentGrade,
+        spend: 0,
+        leads: 0,
+        qualifiedLeads: 0,
+        wlLeads: 0,
+        targetLeads: k.targetLeads,
+        targetQL: k.targetQualifiedLeads,
+        targetWL: k.targetWl,
+        monthlyBudget: k.monthlyBudget,
+      });
     });
 
-    // Accumulate ad-spend and leads from insights
+    const matchesSegmentGrade = (grade: string | null | undefined) =>
+      !gradeFilter || (grade ?? '').trim().toUpperCase() === gradeFilter.toUpperCase();
+
+    // Accumulate ad-spend and leads from insights. Campus-wide segments are
+    // inclusive of every grade (V1 Ads carry no grade).
     insights.forEach(i => {
       const mapping = adMappingMap.get(i.adId);
-      if (mapping && mapping.campus && mapping.grade) {
-        const key = `${mapping.campus}_${mapping.grade}`;
+      if (mapping && mapping.campus && matchesSegmentGrade(mapping.grade)) {
+        const key = `${mapping.campus}_${segmentGrade}`;
         if (!campusGradeMap.has(key)) {
           campusGradeMap.set(key, {
             campus: mapping.campus,
-            grade: mapping.grade,
+            grade: segmentGrade,
             spend: 0,
             leads: 0,
             qualifiedLeads: 0,
@@ -115,8 +137,8 @@ export async function GET(request: Request) {
 
     // Accumulate CRM statuses
     crmLeads.forEach(lead => {
-      if (lead.campus && lead.grade) {
-        const key = `${lead.campus}_${lead.grade}`;
+      if (lead.campus && matchesSegmentGrade(lead.grade)) {
+        const key = `${lead.campus}_${segmentGrade}`;
         if (campusGradeMap.has(key)) {
           const segment = campusGradeMap.get(key);
           if (['qualified_lead', 'wl', 'enrolled'].includes(lead.leadStatus)) segment.qualifiedLeads++;
@@ -211,17 +233,10 @@ export async function GET(request: Request) {
     });
 
     // 5. Total progress metrics
-    let totalTargetLeads = 0;
-    let totalTargetQL = 0;
-    let totalTargetWL = 0;
-    let totalTargetBudget = 0;
-
-    kpiTargets.forEach(k => {
-      totalTargetLeads += k.targetLeads;
-      totalTargetQL += k.targetQualifiedLeads;
-      totalTargetWL += k.targetWl;
-      totalTargetBudget += k.monthlyBudget;
-    });
+    let totalTargetLeads = scopedKpi.targetLeads;
+    let totalTargetQL = scopedKpi.targetQualifiedLeads;
+    let totalTargetWL = scopedKpi.targetWl;
+    let totalTargetBudget = scopedKpi.monthlyBudget;
 
     // Fallbacks
     if (totalTargetBudget === 0) totalTargetBudget = 100000000;
@@ -229,10 +244,16 @@ export async function GET(request: Request) {
     if (totalTargetQL === 0) totalTargetQL = 185;
     if (totalTargetWL === 0) totalTargetWL = 60;
 
-    const totalSpend = insights.reduce((sum, i) => sum + i.spend, 0);
-    const totalLeads = crmLeads.length;
-    const totalQL = crmLeads.filter(l => ['qualified_lead', 'wl', 'enrolled'].includes(l.leadStatus)).length;
-    const totalWL = crmLeads.filter(l => ['wl', 'enrolled'].includes(l.leadStatus)).length;
+    // Actuals follow the same scope as the targets: all grades by default, only
+    // the filtered grade otherwise.
+    const scopedInsights = gradeFilter
+      ? insights.filter(i => matchesSegmentGrade(adMappingMap.get(i.adId)?.grade))
+      : insights;
+    const scopedCrmLeads = gradeFilter ? crmLeads.filter(l => matchesSegmentGrade(l.grade)) : crmLeads;
+    const totalSpend = scopedInsights.reduce((sum, i) => sum + i.spend, 0);
+    const totalLeads = scopedCrmLeads.length;
+    const totalQL = scopedCrmLeads.filter(l => ['qualified_lead', 'wl', 'enrolled'].includes(l.leadStatus)).length;
+    const totalWL = scopedCrmLeads.filter(l => ['wl', 'enrolled'].includes(l.leadStatus)).length;
 
     const achievedLeadsPct = (totalLeads / totalTargetLeads) * 100;
     const forecastLeads = Math.round((totalLeads / daysPassed) * daysInMonth);

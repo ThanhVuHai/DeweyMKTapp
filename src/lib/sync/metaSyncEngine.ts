@@ -10,6 +10,7 @@ import {
 import { assertDatabaseIsolation } from './preflightGuard';
 import { Logger, LogContext, generateCorrelationId } from '@/lib/logger';
 import { CheckpointManager } from './checkpointManager';
+import { reclassifyContentMappings, type ReclassifyResult } from '@/lib/classification/contentMappingSync';
 
 export interface SyncOptions {
   adAccountId: string;
@@ -1250,6 +1251,27 @@ export class MetaSyncEngine {
         ? null
         : `Đồng bộ hoàn tất ${finalStatus.toUpperCase()}: ${successfulDates.length}/${totalDates} ngày thành công, ${failedDates.length} ngày lỗi, ${unprocessedDates.length} ngày chưa xử lý.${failedDates.length > 0 ? ` Lỗi tiêu biểu: ${failedDates[0].error}` : ''}`;
 
+      // V1 auto-classification (campus from campaign name, content code from ad name).
+      // Batched over this account's Ads; isManual mappings are never touched, and a
+      // renamed UNMAPPED campaign is re-classified here. Classification failures are
+      // logged but never fail the data sync (layer separation).
+      let classification: ReclassifyResult | null = null;
+      if (finalStatus !== 'failed') {
+        const tClassificationStart = Date.now();
+        try {
+          classification = await reclassifyContentMappings(prisma, { adAccountIds: [dbAdAccount.id] });
+          timings['classificationMs'] = Date.now() - tClassificationStart;
+        } catch (classificationError: unknown) {
+          await Logger.warn(
+            'SYNC_ENGINE',
+            'ContentClassificationFailed',
+            `Phân loại V1 sau đồng bộ thất bại: ${classificationError instanceof Error ? classificationError.message : String(classificationError)}`,
+            ctx,
+            { stage: 'classification', actor }
+          );
+        }
+      }
+
       // Finalize SyncJob in Neon
       await prisma.syncJob.update({
         where: { id: syncJob.id },
@@ -1296,6 +1318,7 @@ export class MetaSyncEngine {
             totalImpressions: grandTotalImpressions,
             totalClicks: grandTotalClicks,
             recoveredFromCheckpointCount,
+            classification,
           },
         }
       );

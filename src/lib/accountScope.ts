@@ -104,11 +104,19 @@ export function readAccountFilterParam(searchParams: URLSearchParams): string | 
   return searchParams.get('accountIds') ?? searchParams.get('accountId');
 }
 
-/** Resolves the account filter to internal AdAccount UUIDs. Read-only. */
-export async function resolveAdAccountScope(
-  db: AccountScopeDb,
+export type AccountListScope =
+  | { kind: 'all' }
+  | { kind: 'accounts'; accounts: Array<{ id: string; accountId: string }>; unresolved: string[] }
+  | { kind: 'not_found'; requested: string[] };
+
+/**
+ * Resolves the filter to AdAccount rows only (one query, no campaign/ad lookups).
+ * Used by routes that iterate accounts (system checks, re-classification). Read-only.
+ */
+export async function resolveAccountList(
+  db: Pick<AccountScopeDb, 'adAccount'>,
   raw: string | null | undefined
-): Promise<AdAccountScope> {
+): Promise<AccountListScope> {
   const parsed = parseAccountFilter(raw);
   if (parsed.all) return { kind: 'all' };
   if (parsed.ids.length === 0) return { kind: 'not_found', requested: parsed.invalid };
@@ -124,6 +132,17 @@ export async function resolveAdAccountScope(
     ...parsed.ids.filter(id => !matched.some(a => a.id.toLowerCase() === id || a.accountId === id)),
   ];
   if (matched.length === 0) return { kind: 'not_found', requested: unresolved };
+  return { kind: 'accounts', accounts: matched, unresolved };
+}
+
+/** Resolves the account filter to internal AdAccount UUIDs. Read-only. */
+export async function resolveAdAccountScope(
+  db: AccountScopeDb,
+  raw: string | null | undefined
+): Promise<AdAccountScope> {
+  const list = await resolveAccountList(db, raw);
+  if (list.kind !== 'accounts') return list;
+  const { accounts: matched, unresolved } = list;
 
   const adAccountIds = matched.map(a => a.id);
   const [campaigns, adsets, ads] = await Promise.all([

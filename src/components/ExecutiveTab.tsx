@@ -1,6 +1,7 @@
 'use client';
 
 import React from 'react';
+import { formatGradeLabel } from '@/lib/kpiScope';
 import { Target, Check, X, ShieldAlert, Sparkles } from 'lucide-react';
 import { formatVND, formatPercent, formatVNDFull } from '@/lib/metrics';
 
@@ -9,6 +10,7 @@ interface ExecutiveTabProps {
     accountIds?: string; // comma-separated Meta account IDs; empty = all accounts
     dateFrom: string;
     dateTo: string;
+    grade?: string; // empty = campus-wide (official 'ALL' targets)
   };
   currentRole: string; // admin, manager, ads_specialist, content, viewer
   triggerRefresh: number;
@@ -84,6 +86,7 @@ export default function ExecutiveTab({ filters, currentRole, triggerRefresh, onR
           dateTo: filters.dateTo,
         });
         if (filters.accountIds) queryParams.set('accountIds', filters.accountIds);
+        if (filters.grade) queryParams.set('grade', filters.grade);
 
         const res = await fetch(`/api/dashboard/executive?${queryParams.toString()}`);
         const result = (await res.json()) as ExecutiveData & { error?: string };
@@ -254,7 +257,7 @@ export default function ExecutiveTab({ filters, currentRole, triggerRefresh, onR
                 {campusGradePerformance.map((row: CampusGradeItem, idx: number) => (
                   <tr key={idx} className="hover:bg-slate-800/10">
                     <td className="py-3 font-bold text-slate-200">{row.campus}</td>
-                    <td className="py-3">{row.grade}</td>
+                    <td className="py-3">{formatGradeLabel(row.grade)}</td>
                     <td className="py-3 text-right font-medium">{formatVND(row.spend)}</td>
                     <td className="py-3 text-right">{row.leads}</td>
                     <td className="py-3 text-right text-indigo-400 font-bold">{formatVND(row.cpl)}</td>

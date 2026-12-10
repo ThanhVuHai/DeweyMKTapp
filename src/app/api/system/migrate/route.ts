@@ -4,6 +4,40 @@ import { verifyAuth } from '@/lib/auth';
 import { verifyDatabaseIsolation, assertDatabaseIsolation } from '@/lib/sync/preflightGuard';
 import { Logger } from '@/lib/logger';
 import { recordUserAction } from '@/lib/audit';
+import {
+  loadSystemCheckAccounts,
+  snapshotAccountInsights,
+  type AccountInsightsSnapshot,
+} from '@/lib/system/accountTargets';
+
+interface AccountIntegrity {
+  id: string;
+  accountId: string;
+  accountName: string;
+  pre: AccountInsightsSnapshot;
+  post: AccountInsightsSnapshot;
+  status: 'INTACT' | 'CHANGED';
+}
+
+function buildAccountIntegrity(
+  accounts: Array<{ id: string; accountId: string; accountName: string }>,
+  pre: Map<string, AccountInsightsSnapshot>,
+  post: Map<string, AccountInsightsSnapshot>
+): AccountIntegrity[] {
+  return accounts.map(a => {
+    const before = pre.get(a.id) ?? { insightsCount: 0, storedSpend: 0 };
+    const after = post.get(a.id) ?? { insightsCount: 0, storedSpend: 0 };
+    const intact = before.insightsCount === after.insightsCount && before.storedSpend === after.storedSpend;
+    return {
+      id: a.id,
+      accountId: a.accountId,
+      accountName: a.accountName,
+      pre: before,
+      post: after,
+      status: intact ? 'INTACT' : 'CHANGED',
+    };
+  });
+}
 
 export const dynamic = 'force-dynamic';
 
@@ -59,22 +93,22 @@ export async function POST(request: Request) {
 
     assertDatabaseIsolation();
 
-    // 5. Pre-Migration Baseline Verification
-    const targetAccountId = 'act_1380498158917028';
-    const targetDateStart = new Date('2026-10-01T00:00:00.000Z');
-    const targetDateEnd = new Date('2026-10-01T23:59:59.999Z');
-
-    // Baseline GIS Hà Nội advertising metrics for 2026-10-01
-    const preInsights = await prisma.insightsDaily.findMany({
-      where: {
-        adAccount: { accountId: targetAccountId },
-        date: { gte: targetDateStart, lte: targetDateEnd },
-      },
-      select: { id: true, spend: true, impressions: true, clicks: true },
-    });
-
-    const preInsightsCount = preInsights.length;
-    const preStoredSpend = preInsights.reduce((sum, item) => sum + (item.spend || 0), 0);
+    // 5. Pre-Migration Baseline Verification (DEW-105): every linked ACTIVE account,
+    // or the accounts named by ?accountIds= / ?accountId=. One grouped aggregate.
+    const target = await loadSystemCheckAccounts(new URL(request.url).searchParams);
+    if (target.kind === 'not_found') {
+      return NextResponse.json(
+        {
+          success: false,
+          errorCode: 'ACCOUNT_NOT_FOUND',
+          message: `Không tìm thấy tài khoản quảng cáo: ${target.requested.join(', ') || '(trống)'}`,
+        },
+        { status: 404 }
+      );
+    }
+    const baselineAccounts = target.accounts.map(a => ({ id: a.id, accountId: a.accountId, accountName: a.accountName }));
+    const baselineIds = baselineAccounts.map(a => a.id);
+    const preSnapshot = await snapshotAccountInsights(baselineIds);
     const preAuditLogCount = await prisma.auditLog.count();
 
     // Check if SyncLog and SyncCheckpoint tables already exist
@@ -101,6 +135,7 @@ export async function POST(request: Request) {
 
     // 6. Disable runtime execution if already migrated
     if (syncLogAlreadyExists && syncCheckpointAlreadyExists && process.env.ENABLE_RUNTIME_MIGRATION !== 'true') {
+      const accounts = buildAccountIntegrity(baselineAccounts, preSnapshot, preSnapshot);
       return NextResponse.json({
         success: true,
         alreadyApplied: true,
@@ -109,10 +144,11 @@ export async function POST(request: Request) {
         postMigration: {
           syncLogExists: true,
           syncCheckpointExists: true,
-          gisHanoiInsightsCount: preInsightsCount,
-          gisHanoiStoredSpend: Math.round(preStoredSpend),
           auditLogCount: preAuditLogCount,
         },
+        accounts,
+        accountsSummary: { total: accounts.length, intact: accounts.length, changed: 0, filtered: target.filtered, unresolved: target.unresolved },
+        overallStatus: 'INTACT',
         dataIntegrityVerified: true,
       });
     }
@@ -231,22 +267,15 @@ export async function POST(request: Request) {
     `;
     const indexNames = indexes.map(i => i.indexname);
 
-    // Verify advertising records & spend remain unchanged
-    const postInsights = await prisma.insightsDaily.findMany({
-      where: {
-        adAccount: { accountId: targetAccountId },
-        date: { gte: targetDateStart, lte: targetDateEnd },
-      },
-      select: { id: true, spend: true },
-    });
-    const postInsightsCount = postInsights.length;
-    const postStoredSpend = postInsights.reduce((sum, item) => sum + (item.spend || 0), 0);
+    // Verify advertising records & spend remain unchanged, per account
+    const postSnapshot = await snapshotAccountInsights(baselineIds);
+    const accounts = buildAccountIntegrity(baselineAccounts, preSnapshot, postSnapshot);
+    const changedCount = accounts.filter(a => a.status === 'CHANGED').length;
     const postAuditLogCount = await prisma.auditLog.count();
 
     const dataIntegrityPassed =
       syncCheckpointExistsNow &&
-      preInsightsCount === postInsightsCount &&
-      Math.round(preStoredSpend) === Math.round(postStoredSpend) &&
+      changedCount === 0 &&
       postAuditLogCount >= preAuditLogCount;
 
     // Record User Action Audit
@@ -263,6 +292,7 @@ export async function POST(request: Request) {
         syncCheckpointExistsNow,
         indexesCreated: indexNames,
         dataIntegrityPassed,
+        accounts: accounts.map(a => ({ accountId: a.accountId, status: a.status })),
       },
     });
 
@@ -288,18 +318,23 @@ export async function POST(request: Request) {
       preMigration: {
         syncLogAlreadyExists,
         syncCheckpointAlreadyExists,
-        gisHanoiInsightsCount: preInsightsCount,
-        gisHanoiStoredSpend: Math.round(preStoredSpend),
         auditLogCount: preAuditLogCount,
       },
       postMigration: {
         syncLogExists: syncLogExistsNow,
         syncCheckpointExists: syncCheckpointExistsNow,
-        gisHanoiInsightsCount: postInsightsCount,
-        gisHanoiStoredSpend: Math.round(postStoredSpend),
         auditLogCount: postAuditLogCount,
         indexes: indexNames,
       },
+      accounts,
+      accountsSummary: {
+        total: accounts.length,
+        intact: accounts.length - changedCount,
+        changed: changedCount,
+        filtered: target.filtered,
+        unresolved: target.unresolved,
+      },
+      overallStatus: changedCount === 0 ? 'INTACT' : 'CHANGED',
       dataIntegrityVerified: dataIntegrityPassed,
       message: dataIntegrityPassed
         ? 'Migration thành công! Cấu trúc SyncLog và SyncCheckpoint đã sẵn sàng và toàn bộ dữ liệu lịch sử được bảo toàn.'

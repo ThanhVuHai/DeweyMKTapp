@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import { CAMPUS_SCOPE_GRADE, resolveScopedKpiTargets } from '@/lib/kpiScope';
 import {
   adAccountWhere,
   filterCrmLeadsByAccount,
@@ -144,28 +145,29 @@ export async function GET(request: Request) {
     const daysInMonth = new Date(currentYear, currentMonth, 0).getDate();
     const daysPassed = end.getDate();
 
-    // Query KPI Targets matching filters
+    // Query KPI Targets (DEW-203): without a grade filter only the official
+    // campus rows (grade = 'ALL') are read; with a grade filter only that grade.
+    // Campus targets and grade allocations are never summed together.
     const kpiTargets = await prisma.kpiTarget.findMany({
       where: {
         month: currentMonth,
         year: currentYear,
         campus: campusFilter,
-        grade: gradeFilter,
-        source: sourceFilter,
+        grade: { equals: gradeFilter ?? CAMPUS_SCOPE_GRADE, mode: 'insensitive' },
+        ...(sourceFilter ? { source: sourceFilter } : {}),
       }
     });
-
-    let targetLeads = 0;
-    let targetQL = 0;
-    let targetWL = 0;
-    let targetBudget = 0;
-
-    kpiTargets.forEach(k => {
-      targetLeads += k.targetLeads;
-      targetQL += k.targetQualifiedLeads;
-      targetWL += k.targetWl;
-      targetBudget += k.monthlyBudget;
+    const scopedKpi = resolveScopedKpiTargets({
+      kpiTargets,
+      campus: campusFilter,
+      gradeFilter,
+      sourceFilter,
     });
+
+    let targetLeads = scopedKpi.targetLeads;
+    const targetQL = scopedKpi.targetQualifiedLeads;
+    const targetWL = scopedKpi.targetWl;
+    let targetBudget = scopedKpi.monthlyBudget;
 
     // Apply default fallbacks for KPIs if none set
     if (targetBudget === 0) targetBudget = 50000000; // 50M default fallback

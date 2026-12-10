@@ -207,6 +207,7 @@ model ContentMapping {
   creator         String?
   contentStatus   String         @default("testing") // testing, win, fail, scale, archived
   note            String?
+  isManual        Boolean        @default(false) // true = user override; V1 auto-classification never overwrites it
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt
 }

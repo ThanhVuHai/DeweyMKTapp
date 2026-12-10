@@ -1,51 +1,41 @@
 import { NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
-import { parseNamingConvention } from '@/lib/namingConvention';
 import { cookies } from 'next/headers';
+import { resolveAccountList } from '@/lib/accountScope';
+import { reclassifyContentMappings } from '@/lib/classification/contentMappingSync';
 
+/**
+ * POST /api/content-mappings/auto-parse[?accountIds=act_1,act_2]
+ *
+ * V1 re-classification sweep (docs/classification-rules.md):
+ *  - campus from Campaign.campaignName (deweyho/deweytht/deweycg/deweyop/deweyhp),
+ *  - contentId from Ad.adName (CONTENT_CODE_CONTENT_NAME_NICHE),
+ *  - no grade classification,
+ *  - creates missing mappings and refreshes automatic ones; isManual mappings are never touched.
+ */
 export async function POST(request: Request) {
   const unauthorized = await requireAuth(request);
   if (unauthorized) return unauthorized;
 
   try {
-    // 1. Fetch ads that do NOT have a content mapping
-    const adsWithoutMapping = await prisma.ad.findMany({
-      where: {
-        contentMapping: {
-          is: null,
-        },
-      },
-    });
-
-    let count = 0;
-    const parsedMappings = [];
-
-    for (const ad of adsWithoutMapping) {
-      const parsed = parseNamingConvention(ad.adName);
-      if (parsed) {
-        const mapping = await prisma.contentMapping.create({
-          data: {
-            adId: ad.id,
-            contentId: parsed.contentId,
-            campus: parsed.campus,
-            grade: parsed.grade,
-            funnelStage: parsed.funnelStage,
-            campaignTheme: 'Tuyển sinh Tự động Nhận diện',
-            angle: parsed.angle,
-            format: parsed.format,
-            offer: parsed.offer,
-            contentStatus: 'testing',
-            note: 'Tự động phân tích từ định dạng đặt tên adName.',
-          },
-        });
-        parsedMappings.push(mapping);
-        count++;
-      }
+    const { searchParams } = new URL(request.url);
+    const accountScope = await resolveAccountList(
+      prisma,
+      searchParams.get('accountIds') ?? searchParams.get('accountId')
+    );
+    if (accountScope.kind === 'not_found') {
+      return NextResponse.json(
+        { success: false, errorCode: 'ACCOUNT_NOT_FOUND', error: 'Không tìm thấy tài khoản quảng cáo được chọn.' },
+        { status: 404 }
+      );
     }
 
-    // Write audit log if parsed any
-    if (count > 0) {
+    const result = await reclassifyContentMappings(prisma, {
+      adAccountIds: accountScope.kind === 'accounts' ? accountScope.accounts.map(a => a.id) : undefined,
+    });
+
+    if (result.created > 0 || result.updated > 0) {
       let userId: string | null = null;
       try {
         const cookieStore = await cookies();
@@ -64,15 +54,20 @@ export async function POST(request: Request) {
           action: 'AUTO_PARSE_CONTENT_MAPPINGS',
           entityType: 'CONTENT_MAPPING',
           entityId: 'BATCH',
-          afterJson: JSON.stringify({ parsedCount: count, parsedMappings }),
+          afterJson: JSON.stringify({ rules: 'V1', ...result }),
         },
       });
     }
 
+    const { campusStatus } = result;
     return NextResponse.json({
       success: true,
-      message: `Tự động phân tích và tạo thành công ${count} mẫu content mapping.`,
-      count,
+      message:
+        `Phân loại V1: tạo mới ${result.created}, cập nhật ${result.updated}, giữ nguyên ${result.unchanged}, ` +
+        `bỏ qua ${result.skippedManual} mapping nhập tay. Campaign: ${campusStatus.MAPPED} xác định, ` +
+        `${campusStatus.CONFLICT} xung đột, ${campusStatus.UNMAPPED} chưa xác định.`,
+      count: result.created + result.updated,
+      ...result,
     });
   } catch (error: unknown) {
     console.error('Auto parse content mappings failed:', error);

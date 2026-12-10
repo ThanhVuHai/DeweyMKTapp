@@ -122,7 +122,7 @@ export default function AuditTab({ triggerRefresh }: AuditTabProps) {
         setMigrationMessage({
           text: data.alreadyApplied
             ? 'Bảng SyncLog đã sẵn sàng. Runtime migration execution đã được vô hiệu hóa để bảo đảm an toàn.'
-            : `Migration thành công! Cấu trúc SyncLog đã sẵn sàng và toàn vẹn dữ liệu được bảo toàn (GIS Hà Nội: ${data.postMigration?.gisHanoiInsightsCount} insights, ${data.postMigration?.gisHanoiStoredSpend?.toLocaleString()} VND). Runtime migration đã được khóa.`,
+            : `Migration thành công! Cấu trúc SyncLog đã sẵn sàng; toàn vẹn dữ liệu: ${data.accountsSummary?.intact ?? 0}/${data.accountsSummary?.total ?? 0} tài khoản không đổi (${data.overallStatus ?? 'N/A'}). Runtime migration đã được khóa.`,
           success: true,
         });
         setRefreshTick(t => t + 1);

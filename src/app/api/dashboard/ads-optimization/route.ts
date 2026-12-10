@@ -113,7 +113,14 @@ export async function GET(request: Request) {
     // Fetch structures (budgets/status) from DB
     const campaigns = level === 'campaign' ? await prisma.campaign.findMany() : [];
     const adsets = level === 'adset' ? await prisma.adSet.findMany() : [];
-    const dbAds = level === 'ad' ? await prisma.ad.findMany({ include: { contentMapping: true } }) : [];
+    const dbAds = level === 'ad'
+      ? await prisma.ad.findMany({
+          where: adAccountWhere(accountScope),
+          select: { adId: true, effectiveStatus: true, campaign: { select: { campaignName: true } } },
+        })
+      : [];
+    // Current campaign name per ad (source of V1 campus classification).
+    const adCampaignNameMap = new Map<string, string>();
 
     const budgetMap = new Map();
     const statusMap = new Map();
@@ -128,6 +135,7 @@ export async function GET(request: Request) {
     });
     dbAds.forEach(a => {
       statusMap.set(a.adId, a.effectiveStatus);
+      if (a.campaign?.campaignName) adCampaignNameMap.set(a.adId, a.campaign.campaignName);
     });
 
     // 4. Build output models with Metrics and Recommendations
@@ -235,6 +243,7 @@ export async function GET(request: Request) {
         recommendationSeverity: activeRec.severity,
         recommendationReason: activeRec.reason,
         contentMapping: adMappingMap.get(level === 'ad' ? obj.id : undefined) || null,
+        ...(level === 'ad' ? { campaignName: adCampaignNameMap.get(obj.id) ?? null } : {}),
         lastUpdated: sortedRecords.length > 0 ? sortedRecords[sortedRecords.length - 1].date : new Date(),
       });
     }

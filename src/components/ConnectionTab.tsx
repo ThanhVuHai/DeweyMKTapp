@@ -178,19 +178,25 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
       connectionExists: boolean;
       connectionName?: string;
       status?: string;
-      dataMode: 'LIVE' | 'MOCK' | 'UNKNOWN';
+      dataMode: 'LIVE' | 'MOCK' | 'UNKNOWN' | 'MIXED';
       tokenValid: boolean;
       hasAdsRead: boolean;
       hasBusinessManagement: boolean;
       userName?: string;
-      targetAccountLinked: boolean;
-      targetAccountAccessible: boolean;
-      targetAccountId: string;
-      targetAccountName?: string;
       error?: string;
     };
-    task2Readiness: {
+    accounts: Array<{
+      id: string;
+      accountId: string;
+      accountName: string;
+      dataMode: 'LIVE' | 'MOCK' | 'UNKNOWN';
+      accessible: boolean;
       status: 'READY' | 'BLOCKED';
+      blockers: string[];
+    }>;
+    accountsSummary: { total: number; ready: number; blocked: number };
+    task2Readiness: {
+      status: 'READY' | 'PARTIAL' | 'BLOCKED';
       blockers: string[];
       canExecuteSync: boolean;
     };
@@ -1070,7 +1076,7 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
                 <div className="bg-slate-950/40 p-2.5 rounded-xl border border-slate-850 space-y-1 sm:col-span-2">
                   <div className="flex items-center justify-between">
                     <span className="text-slate-500 font-bold uppercase text-4xs flex items-center gap-1">
-                      <Key className="w-3 h-3 text-amber-400" /> Meta API & GIS Hà Nội Access
+                      <Key className="w-3 h-3 text-amber-400" /> Meta API & Tài khoản quảng cáo
                     </span>
                     <span
                       className={`px-1.5 py-0.2 rounded text-4xs font-bold uppercase border ${
@@ -1090,12 +1096,33 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
                       </span>
                     </div>
                     <div>
-                      <span className="text-slate-500 block">GIS Hà Nội (act_1380498158917028):</span>
-                      <span className={preflightData.meta.targetAccountAccessible ? 'text-emerald-400 font-bold' : 'text-amber-400 font-bold'}>
-                        {preflightData.meta.targetAccountAccessible ? '✓ Sẵn sàng truy cập' : 'Chưa xác thực'}
+                      <span className="text-slate-500 block">Tài khoản sẵn sàng:</span>
+                      <span
+                        className={
+                          preflightData.accountsSummary.total > 0 &&
+                          preflightData.accountsSummary.ready === preflightData.accountsSummary.total
+                            ? 'text-emerald-400 font-bold'
+                            : 'text-amber-400 font-bold'
+                        }
+                      >
+                        {preflightData.accountsSummary.ready}/{preflightData.accountsSummary.total}
                       </span>
                     </div>
                   </div>
+                  {preflightData.accounts.length > 0 && (
+                    <ul className="pt-1 space-y-0.5 text-4xs font-mono">
+                      {preflightData.accounts.map(acc => (
+                        <li key={acc.id} className="flex items-center justify-between gap-2">
+                          <span className="text-slate-300 truncate" title={acc.blockers.join(' · ')}>
+                            {acc.accountName} <span className="text-slate-500">({acc.accountId})</span>
+                          </span>
+                          <span className={acc.status === 'READY' ? 'text-emerald-400 font-bold' : 'text-amber-400 font-bold'}>
+                            {acc.status === 'READY' ? '✓ READY' : `BLOCKED (${acc.blockers.length})`}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </div>
               </div>
             </div>
@@ -1450,7 +1477,9 @@ export default function ConnectionTab({ currentRole, triggerRefresh, onRefresh, 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-3xs">
             <div className="bg-slate-900/60 p-3 rounded-xl border border-slate-850 space-y-1">
               <span className="text-slate-500 font-bold uppercase text-4xs block">Tài khoản Kích hoạt Sync</span>
-              <span className="font-bold text-slate-200 block truncate">GIS Hà Nội</span>
+              <span className="font-bold text-slate-200 block truncate">
+                {linkedAccounts.filter(a => a.status === 'ACTIVE').length} tài khoản ACTIVE
+              </span>
               <span className="px-1.5 py-0.2 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 rounded text-4xs font-bold uppercase inline-block">
                 BẬT (ACTIVE)
               </span>

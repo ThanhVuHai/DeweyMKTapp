@@ -7,6 +7,31 @@ import {
   verifyDatabaseIsolation,
   IsolationStatus,
 } from '@/lib/sync/preflightGuard';
+import { batchProcess } from '@/lib/sync/metaSyncEngine';
+import {
+  loadSystemCheckAccounts,
+  summarizeAccountStatuses,
+  type SystemCheckAccount,
+} from '@/lib/system/accountTargets';
+
+type DataMode = 'LIVE' | 'MOCK' | 'UNKNOWN';
+
+export interface AccountPreflight {
+  /** Internal AdAccount.id (UUID). */
+  id: string;
+  /** Meta ad account ID (act_...). */
+  accountId: string;
+  accountName: string;
+  currency: string;
+  accountStatus: string | null;
+  connectionName: string | null;
+  dataMode: DataMode;
+  tokenValid: boolean;
+  hasAdsRead: boolean;
+  accessible: boolean;
+  status: 'READY' | 'BLOCKED';
+  blockers: string[];
+}
 
 export interface PreflightResponse {
   success: boolean;
@@ -42,19 +67,26 @@ export interface PreflightResponse {
     connectionExists: boolean;
     connectionName?: string;
     status?: string;
-    dataMode: 'LIVE' | 'MOCK' | 'UNKNOWN';
+    dataMode: DataMode | 'MIXED';
     tokenValid: boolean;
     hasAdsRead: boolean;
     hasBusinessManagement: boolean;
     userName?: string;
-    targetAccountLinked: boolean;
-    targetAccountAccessible: boolean;
-    targetAccountId: string;
-    targetAccountName?: string;
     error?: string;
   };
+  /** Per-account readiness (all linked ACTIVE accounts, or the requested ones). */
+  accounts: AccountPreflight[];
+  accountsSummary: {
+    total: number;
+    ready: number;
+    blocked: number;
+    filtered: boolean;
+    unresolved: string[];
+  };
   task2Readiness: {
-    status: 'READY' | 'BLOCKED';
+    /** READY = every account ready; PARTIAL = some; BLOCKED = none or a global blocker. */
+    status: 'READY' | 'PARTIAL' | 'BLOCKED';
+    /** Global blockers followed by per-account blockers (prefixed with the account). */
     blockers: string[];
     canExecuteSync: boolean;
   };
@@ -102,89 +134,159 @@ export async function GET(request: Request) {
       blockers.push(`Cách ly Database chưa đạt PASS (${isolationResult.status}): ${isolationResult.message}`);
     }
 
-    // 5. Existing MetaConnection and AdAccount availability
+    // 5. Meta connections and per-account readiness (DEW-105: no hardcoded account)
+    const { searchParams } = new URL(request.url);
+    let target: Awaited<ReturnType<typeof loadSystemCheckAccounts>>;
+    try {
+      target = await loadSystemCheckAccounts(searchParams);
+    } catch (accountsErr: unknown) {
+      // DB unavailable: report it as a blocker instead of failing the whole diagnosis.
+      blockers.push(`Lỗi truy vấn danh sách tài khoản quảng cáo: ${(accountsErr as Error).message}`);
+      target = { kind: 'ok', filtered: false, accounts: [], unresolved: [] };
+    }
+    if (target.kind === 'not_found') {
+      return NextResponse.json(
+        {
+          success: false,
+          errorCode: 'ACCOUNT_NOT_FOUND',
+          error: `Không tìm thấy tài khoản quảng cáo: ${target.requested.join(', ') || '(trống)'}`,
+        },
+        { status: 404 }
+      );
+    }
+
     let connectionExists = false;
     let connectionName: string | undefined = undefined;
     let connectionStatus: string | undefined = undefined;
-    let dataMode: 'LIVE' | 'MOCK' | 'UNKNOWN' = 'UNKNOWN';
-    let tokenValid = false;
-    let hasAdsRead = false;
-    let hasBusinessManagement = false;
     let userName: string | undefined = undefined;
-    let targetAccountLinked = false;
-    let targetAccountAccessible = false;
-    let targetAccountName: string | undefined = undefined;
     let metaError: string | undefined = undefined;
-
-    const targetAccountId = 'act_1380498158917028';
+    let hasBusinessManagement = false;
+    const accountResults: AccountPreflight[] = [];
 
     try {
-      const activeConnection = await prisma.metaConnection.findFirst({
-        include: { adAccounts: true },
-        orderBy: { createdAt: 'desc' },
-      });
-
-      if (activeConnection) {
+      const latestConnection = await prisma.metaConnection.findFirst({ orderBy: { createdAt: 'desc' } });
+      if (latestConnection) {
         connectionExists = true;
-        connectionName = activeConnection.connectionName;
-        connectionStatus = activeConnection.status;
-
-        const decryptedToken = MetaApiService.getDecryptedToken(activeConnection);
-        const isMock = isMockToken(decryptedToken);
-        dataMode = isMock ? 'MOCK' : 'LIVE';
-
-        // Check if GIS Hà Nội is linked
-        const linkedAccount = activeConnection.adAccounts.find(
-          a => a.accountId === targetAccountId || a.accountId === targetAccountId.replace('act_', '')
-        );
-        if (linkedAccount) {
-          targetAccountLinked = true;
-          targetAccountName = linkedAccount.accountName;
-        }
-
-        // Validate token permissions live against Meta Graph API
-        try {
-          const tokenInfo = await MetaApiService.getTokenPermissions(activeConnection);
-          tokenValid = !!tokenInfo.valid;
-          hasAdsRead = !!tokenInfo.hasAdsRead;
-          hasBusinessManagement = !!tokenInfo.hasBusinessManagement;
-          userName = tokenInfo.userName;
-
-          if (!hasAdsRead) {
-            blockers.push("Token Meta thiếu quyền bắt buộc 'ads_read'.");
-          }
-        } catch (tokErr: unknown) {
-          tokenValid = false;
-          metaError = (tokErr as Error).message;
-          blockers.push(`Kiểm tra Token Meta thất bại: ${metaError}`);
-        }
-
-        // Validate target account accessibility
-        if (tokenValid && hasAdsRead) {
-          try {
-            const accInfo = await MetaApiService.getAdAccount(targetAccountId, activeConnection);
-            if (accInfo) {
-              targetAccountAccessible = true;
-              targetAccountName = accInfo.accountName || targetAccountName;
-            }
-          } catch (accErr: unknown) {
-            targetAccountAccessible = false;
-            blockers.push(`Không thể truy cập tài khoản GIS Hà Nội (${targetAccountId}): ${(accErr as Error).message}`);
-          }
-        }
-
-        if (dataMode === 'MOCK') {
-          blockers.push('Kết nối đang ở chế độ MOCK (Token Demo). Cần cập nhật Token Meta thật để tiến hành đồng bộ dữ liệu.');
-        }
+        connectionName = latestConnection.connectionName;
+        connectionStatus = latestConnection.status;
       } else {
         blockers.push('Chưa tìm thấy bản ghi MetaConnection nào trong cơ sở dữ liệu.');
       }
+
+      if (target.accounts.length === 0 && connectionExists) {
+        blockers.push(
+          target.filtered
+            ? 'Không có tài khoản nào khớp bộ lọc.'
+            : 'Chưa có tài khoản quảng cáo ACTIVE nào được liên kết.'
+        );
+      }
+
+      // Token permissions: one live check per distinct connection (read-only GET).
+      type TokenCheck = {
+        dataMode: DataMode;
+        valid: boolean;
+        hasAdsRead: boolean;
+        hasBusinessManagement: boolean;
+        userName?: string;
+        error?: string;
+      };
+      const connections = new Map<string, NonNullable<SystemCheckAccount['metaConnection']>>();
+      for (const a of target.accounts) {
+        if (a.metaConnection) connections.set(a.metaConnection.id, a.metaConnection);
+      }
+      const tokenChecks = new Map<string, TokenCheck>();
+      await Promise.all(
+        Array.from(connections.values()).map(async conn => {
+          const isMock = isMockToken(MetaApiService.getDecryptedToken(conn));
+          const check: TokenCheck = {
+            dataMode: isMock ? 'MOCK' : 'LIVE',
+            valid: false,
+            hasAdsRead: false,
+            hasBusinessManagement: false,
+          };
+          try {
+            const tokenInfo = await MetaApiService.getTokenPermissions(conn);
+            check.valid = !!tokenInfo.valid;
+            check.hasAdsRead = !!tokenInfo.hasAdsRead;
+            check.hasBusinessManagement = !!tokenInfo.hasBusinessManagement;
+            check.userName = tokenInfo.userName;
+          } catch (tokErr: unknown) {
+            check.error = (tokErr as Error).message;
+          }
+          tokenChecks.set(conn.id, check);
+        })
+      );
+
+      // Account accessibility: bounded concurrency to respect Meta rate limits.
+      const checked = await batchProcess(target.accounts, 5, async (account): Promise<AccountPreflight> => {
+        const accountBlockers: string[] = [];
+        const token = account.metaConnection ? tokenChecks.get(account.metaConnection.id) : undefined;
+        let accessible = false;
+        let accountName = account.accountName;
+
+        if (account.status !== 'ACTIVE') {
+          accountBlockers.push(`Tài khoản không ở trạng thái ACTIVE (${account.status ?? 'không rõ'}).`);
+        }
+        if (!token) {
+          accountBlockers.push('Tài khoản chưa gắn MetaConnection hợp lệ.');
+        } else {
+          if (token.error) accountBlockers.push(`Kiểm tra Token Meta thất bại: ${token.error}`);
+          else if (!token.valid) accountBlockers.push('Token Meta không hợp lệ.');
+          else if (!token.hasAdsRead) accountBlockers.push("Token Meta thiếu quyền bắt buộc 'ads_read'.");
+          if (token.dataMode === 'MOCK') {
+            accountBlockers.push('Kết nối đang ở chế độ MOCK (Token Demo). Cần Token Meta thật để đồng bộ.');
+          }
+          if (token.valid && token.hasAdsRead && account.metaConnection) {
+            try {
+              const accInfo = await MetaApiService.getAdAccount(account.accountId, account.metaConnection);
+              if (accInfo) {
+                accessible = true;
+                accountName = accInfo.accountName || accountName;
+              }
+            } catch (accErr: unknown) {
+              accountBlockers.push(`Không thể truy cập tài khoản trên Meta: ${(accErr as Error).message}`);
+            }
+          }
+        }
+
+        return {
+          id: account.id,
+          accountId: account.accountId,
+          accountName,
+          currency: account.currency,
+          accountStatus: account.status,
+          connectionName: account.metaConnection?.connectionName ?? null,
+          dataMode: token?.dataMode ?? 'UNKNOWN',
+          tokenValid: !!token?.valid,
+          hasAdsRead: !!token?.hasAdsRead,
+          accessible,
+          status: accountBlockers.length === 0 && accessible ? 'READY' : 'BLOCKED',
+          blockers: accountBlockers,
+        };
+      });
+      accountResults.push(...checked);
+
+      const firstToken = Array.from(tokenChecks.values())[0];
+      userName = firstToken?.userName;
+      hasBusinessManagement =
+        tokenChecks.size > 0 && Array.from(tokenChecks.values()).every(t => t.hasBusinessManagement);
+      metaError = firstToken?.error;
     } catch (queryErr: unknown) {
       metaError = (queryErr as Error).message;
       blockers.push(`Lỗi truy vấn thông tin MetaConnection từ DB: ${metaError}`);
     }
 
-    const canExecuteSync = blockers.length === 0 && isolationResult.status === 'PASS' && dataMode === 'LIVE';
+    const tokenModes = new Set(accountResults.map(a => a.dataMode));
+    const dataMode: PreflightResponse['meta']['dataMode'] =
+      tokenModes.size === 0 ? 'UNKNOWN' : tokenModes.size === 1 ? Array.from(tokenModes)[0] : 'MIXED';
+    const globalBlocked = blockers.length > 0 || isolationResult.status !== 'PASS';
+    const overallStatus = summarizeAccountStatuses(accountResults, globalBlocked);
+    const readyCount = accountResults.filter(a => a.status === 'READY').length;
+    const allBlockers = [
+      ...blockers,
+      ...accountResults.flatMap(a => a.blockers.map(b => `${a.accountName} (${a.accountId}): ${b}`)),
+    ];
+    const canExecuteSync = overallStatus !== 'BLOCKED';
 
     const responsePayload: PreflightResponse = {
       success: true,
@@ -221,19 +323,23 @@ export async function GET(request: Request) {
         connectionName,
         status: connectionStatus,
         dataMode,
-        tokenValid,
-        hasAdsRead,
+        tokenValid: accountResults.length > 0 && accountResults.every(a => a.tokenValid),
+        hasAdsRead: accountResults.length > 0 && accountResults.every(a => a.hasAdsRead),
         hasBusinessManagement,
         userName,
-        targetAccountLinked,
-        targetAccountAccessible,
-        targetAccountId,
-        targetAccountName,
         error: metaError,
       },
+      accounts: accountResults,
+      accountsSummary: {
+        total: accountResults.length,
+        ready: readyCount,
+        blocked: accountResults.length - readyCount,
+        filtered: target.filtered,
+        unresolved: target.unresolved,
+      },
       task2Readiness: {
-        status: canExecuteSync ? 'READY' : 'BLOCKED',
-        blockers,
+        status: overallStatus,
+        blockers: allBlockers,
         canExecuteSync,
       },
     };

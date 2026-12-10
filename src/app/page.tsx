@@ -403,7 +403,7 @@ export default function DashboardPage() {
       case 'executive':
         return (
           <ExecutiveTab 
-            filters={{ accountIds: accountIdsParam, dateFrom, dateTo }} 
+            filters={{ accountIds: accountIdsParam, dateFrom, dateTo, grade }} 
             currentRole="admin" 
             triggerRefresh={triggerRefresh}
             onRefresh={() => setTriggerRefresh(prev => prev + 1)}
