@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
-import { CAMPUS_SCOPE_GRADE, resolveScopedKpiTargets } from '@/lib/kpiScope';
+import { CAMPUS_SCOPE_GRADE, attainmentPct, resolveDashboardKpiTarget, SYSTEM_SCOPE_CAMPUS } from '@/lib/kpiScope';
 import {
   adAccountWhere,
   filterCrmLeadsByAccount,
@@ -9,8 +9,21 @@ import {
   resolveAdAccountScope,
   scopeMetaObjectIds,
 } from '@/lib/accountScope';
-import { calculateMetrics } from '@/lib/metrics';
+import { calculateMetrics, safeDivide } from '@/lib/metrics';
+import { crmValue, isCrmConnected } from '@/lib/crmStatus';
+import { CHANNELS, UNKNOWN_CHANNEL_LABEL } from '@/lib/channel';
+import {
+  channelForInsight,
+  filterDashboardInsights,
+  loadChannelContext,
+  loadCrmStatus,
+} from '@/lib/dashboardData';
 import type { Recommendation } from '@prisma/client';
+
+const QL_STATUSES = ['qualified_lead', 'wl', 'enrolled'];
+const WL_STATUSES = ['wl', 'enrolled'];
+/** Recommendation types that depend on CRM data; hidden when CRM is not CONNECTED. */
+const CRM_DEPENDENT_RECOMMENDATIONS = ['CHECK_LEAD_QUALITY', 'CHECK_SALES'];
 
 export async function GET(request: Request) {
   const unauthorized = await requireAuth(request);
@@ -20,14 +33,16 @@ export async function GET(request: Request) {
     const { searchParams } = new URL(request.url);
     const dateFromParam = searchParams.get('dateFrom');
     const dateToParam = searchParams.get('dateTo');
+    const campusFilter = searchParams.get('campus') || undefined;
+    const sourceFilter = searchParams.get('source') || undefined;
+    // DEW-304: per-grade dashboard filtering is deferred; any `grade` param is ignored.
     const accountScope = await resolveAdAccountScope(prisma, readAccountFilterParam(searchParams));
-    const gradeFilter = searchParams.get('grade')?.trim() || undefined;
 
     // Default dates: last 30 days
     const now = new Date();
     const defaultStart = new Date();
     defaultStart.setDate(now.getDate() - 30);
-    
+
     const start = dateFromParam ? new Date(dateFromParam) : defaultStart;
     const end = dateToParam ? new Date(dateToParam) : now;
     start.setHours(0, 0, 0, 0);
@@ -39,227 +54,179 @@ export async function GET(request: Request) {
     const daysPassed = end.getDate();
     const remainingDays = Math.max(1, daysInMonth - daysPassed);
 
-    // 1. Fetch KPI Targets (DEW-203): campus-wide view reads only grade = 'ALL'
-    // (official campus targets); a grade filter reads only that grade. Campus and
-    // grade-allocation rows are never summed together.
+    // 1. KPI targets, locked to grade = 'ALL' (DEW-304)
     const kpiTargets = await prisma.kpiTarget.findMany({
       where: {
         month: currentMonth,
         year: currentYear,
-        grade: { equals: gradeFilter ?? CAMPUS_SCOPE_GRADE, mode: 'insensitive' },
+        grade: { equals: CAMPUS_SCOPE_GRADE, mode: 'insensitive' },
+        ...(campusFilter ? { campus: campusFilter } : {}),
+        ...(sourceFilter ? { source: sourceFilter } : {}),
       },
     });
-    const scopedKpi = resolveScopedKpiTargets({ kpiTargets, gradeFilter });
-    const segmentGrade = gradeFilter ?? CAMPUS_SCOPE_GRADE;
+    const kpi = resolveDashboardKpiTarget({ kpiTargets, campus: campusFilter, sourceFilter });
 
-    // 2. Fetch Daily Insights at AD level
+    // 2. Ad-level insights, filtered exactly like the overview (same helper) so the
+    //    Meta Leads totals match under identical filters (DEW-303).
     const insights = await prisma.insightsDaily.findMany({
-      where: { level: 'ad', ...adAccountWhere(accountScope), date: { gte: start, lte: end } }
+      where: { level: 'ad', ...adAccountWhere(accountScope), date: { gte: start, lte: end } },
     });
-
     const adIds = Array.from(new Set(insights.map(i => i.adId)));
     const ads = await prisma.ad.findMany({
       where: { adId: { in: adIds } },
-      include: { contentMapping: true }
+      include: { contentMapping: true },
     });
-
-    const adMappingMap = new Map();
+    const adMappingMap = new Map<string, { campus?: string | null } | undefined>();
     ads.forEach(ad => {
       if (ad.contentMapping) adMappingMap.set(ad.adId, ad.contentMapping);
     });
+    const channelCtx = await loadChannelContext(prisma, insights);
+    const filteredInsights = filterDashboardInsights(insights, {
+      adMappingMap,
+      channelCtx,
+      campusFilter,
+      sourceFilter,
+    });
 
-    // Fetch CRM Leads
+    // CRM leads (account-scoped, same campus/source filters)
     const crmLeads = filterCrmLeadsByAccount(
-      await prisma.crmLead.findMany({
-        where: { leadDate: { gte: start, lte: end } }
-      }),
+      await prisma.crmLead.findMany({ where: { leadDate: { gte: start, lte: end } } }),
       accountScope
-    );
+    ).filter(l => (!campusFilter || l.campus === campusFilter) && (!sourceFilter || l.source === sourceFilter));
 
-    // Join insights with ContentMapping for Segment Breakdown
-    const campusGradeMap = new Map();
-    
-    // One segment per campus at the requested scope (campus-wide 'ALL' or the
-    // filtered grade). Targets come from the scoped resolution only.
-    scopedKpi.matchedTargets.forEach(k => {
-      const key = `${k.campus}_${segmentGrade}`;
-      const existing = campusGradeMap.get(key);
-      if (existing) {
-        // Legacy per-source rows of the same scope are summed (never mixed with other grades).
-        existing.targetLeads += k.targetLeads;
-        existing.targetQL += k.targetQualifiedLeads;
-        existing.targetWL += k.targetWl;
-        existing.monthlyBudget += k.monthlyBudget;
-        return;
-      }
-      campusGradeMap.set(key, {
-        campus: k.campus,
-        grade: segmentGrade,
-        spend: 0,
-        leads: 0,
-        qualifiedLeads: 0,
-        wlLeads: 0,
-        targetLeads: k.targetLeads,
-        targetQL: k.targetQualifiedLeads,
-        targetWL: k.targetWl,
-        monthlyBudget: k.monthlyBudget,
-      });
+    let totalSpend = 0;
+    let totalLeads = 0;
+    let totalImpressions = 0;
+    let totalReach = 0;
+    for (const i of filteredInsights) {
+      totalSpend += i.spend;
+      totalLeads += i.leads;
+      totalImpressions += i.impressions;
+      totalReach += i.reach;
+    }
+
+    const crm = await loadCrmStatus(prisma, {
+      metaLeadsInPeriod: totalLeads,
+      crmLeadsInPeriod: crmLeads.length,
     });
+    const crmConnected = isCrmConnected(crm.status);
 
-    const matchesSegmentGrade = (grade: string | null | undefined) =>
-      !gradeFilter || (grade ?? '').trim().toUpperCase() === gradeFilter.toUpperCase();
-
-    // Accumulate ad-spend and leads from insights. Campus-wide segments are
-    // inclusive of every grade (V1 Ads carry no grade).
-    insights.forEach(i => {
-      const mapping = adMappingMap.get(i.adId);
-      if (mapping && mapping.campus && matchesSegmentGrade(mapping.grade)) {
-        const key = `${mapping.campus}_${segmentGrade}`;
-        if (!campusGradeMap.has(key)) {
-          campusGradeMap.set(key, {
-            campus: mapping.campus,
-            grade: segmentGrade,
-            spend: 0,
-            leads: 0,
-            qualifiedLeads: 0,
-            wlLeads: 0,
-            targetLeads: 0,
-            targetQL: 0,
-            targetWL: 0,
-            monthlyBudget: 0,
-          });
-        }
-        const segment = campusGradeMap.get(key);
-        segment.spend += i.spend;
-        segment.leads += i.leads;
+    // 3. Campus breakdown (campus-wide, grade = 'ALL'). Targets come from each
+    //    campus' own rows; the campus = 'ALL' summary row is never a segment.
+    type Segment = { campus: string; spend: number; leads: number; ql: number; wl: number };
+    const segments = new Map<string, Segment>();
+    const segmentFor = (campus: string) => {
+      let seg = segments.get(campus);
+      if (!seg) {
+        seg = { campus, spend: 0, leads: 0, ql: 0, wl: 0 };
+        segments.set(campus, seg);
       }
-    });
-
-    // Accumulate CRM statuses
-    crmLeads.forEach(lead => {
-      if (lead.campus && matchesSegmentGrade(lead.grade)) {
-        const key = `${lead.campus}_${segmentGrade}`;
-        if (campusGradeMap.has(key)) {
-          const segment = campusGradeMap.get(key);
-          if (['qualified_lead', 'wl', 'enrolled'].includes(lead.leadStatus)) segment.qualifiedLeads++;
-          if (['wl', 'enrolled'].includes(lead.leadStatus)) segment.wlLeads++;
-        }
+      return seg;
+    };
+    for (const k of kpiTargets) {
+      if (k.campus.trim().toUpperCase() !== SYSTEM_SCOPE_CAMPUS) segmentFor(k.campus);
+    }
+    for (const i of filteredInsights) {
+      const campus = adMappingMap.get(i.adId)?.campus;
+      if (!campus) continue;
+      const seg = segmentFor(campus);
+      seg.spend += i.spend;
+      seg.leads += i.leads;
+    }
+    if (crmConnected) {
+      for (const lead of crmLeads) {
+        const seg = lead.campus ? segments.get(lead.campus) : undefined;
+        if (!seg) continue;
+        if (QL_STATUSES.includes(lead.leadStatus)) seg.ql++;
+        if (WL_STATUSES.includes(lead.leadStatus)) seg.wl++;
       }
-    });
+    }
 
-    // 3. Compile Campus/Grade performance list
-    const campusGradePerformance = Array.from(campusGradeMap.values()).map(seg => {
-      const metrics = calculateMetrics({
-        spend: seg.spend,
-        impressions: 0, reach: 0, clicks: 0, linkClicks: 0,
-        leads: seg.leads,
-        qualifiedLeads: seg.qualifiedLeads,
-        wlLeads: seg.wlLeads
-      });
+    const timeRatio = daysPassed / daysInMonth;
+    const campusGradePerformance = Array.from(segments.values()).map(seg => {
+      const target = resolveDashboardKpiTarget({ kpiTargets, campus: seg.campus, sourceFilter });
+      const kpiProgressPct = attainmentPct(seg.leads, target.targetLeads);
 
-      const achievedLeadsPct = seg.targetLeads > 0 ? (seg.leads / seg.targetLeads) * 100 : 0;
-      
-      // Calculate Status based on time pacing vs achievement
-      const timeRatio = daysPassed / daysInMonth;
-      const expectedRatio = timeRatio * 0.85; // Allow 15% slack
-      const progressRatio = seg.targetLeads > 0 ? seg.leads / seg.targetLeads : 1;
-
-      let status = 'On track';
-      if (progressRatio < expectedRatio * 0.5) status = 'Critical';
-      else if (progressRatio < expectedRatio * 0.8) status = 'At risk';
-      else if (progressRatio < expectedRatio) status = 'Slightly behind';
-
-      const forecastLeads = (seg.leads / daysPassed) * daysInMonth;
+      let status = 'Chưa đặt KPI';
+      if (kpiProgressPct !== null) {
+        const expectedRatio = timeRatio * 0.85; // allow 15% slack
+        const progressRatio = kpiProgressPct / 100;
+        status = 'On track';
+        if (progressRatio < expectedRatio * 0.5) status = 'Critical';
+        else if (progressRatio < expectedRatio * 0.8) status = 'At risk';
+        else if (progressRatio < expectedRatio) status = 'Slightly behind';
+      }
 
       return {
         campus: seg.campus,
-        grade: seg.grade,
+        grade: CAMPUS_SCOPE_GRADE,
         spend: seg.spend,
         leads: seg.leads,
-        cpl: metrics.cpl,
-        ql: seg.qualifiedLeads,
-        cpql: metrics.cpql,
-        wl: seg.wlLeads,
-        cpwl: metrics.cpwl,
-        kpiProgressPct: achievedLeadsPct,
-        forecastLeads: Math.round(forecastLeads),
+        cpl: safeDivide(seg.spend, seg.leads, null),
+        ql: crmValue(crm.status, seg.ql),
+        cpql: crmValue(crm.status, safeDivide(seg.spend, seg.ql, null)),
+        wl: crmValue(crm.status, seg.wl),
+        cpwl: crmValue(crm.status, safeDivide(seg.spend, seg.wl, null)),
+        kpiProgressPct,
+        forecastLeads: Math.round((seg.leads / daysPassed) * daysInMonth),
         status,
-        monthlyBudget: seg.monthlyBudget,
-        targetLeads: seg.targetLeads,
+        monthlyBudget: target.monthlyBudget,
+        targetLeads: target.targetLeads,
       };
     });
 
-    // 4. Source Breakdown (LeadAds, Messenger, Conversion)
-    const sources = ['LeadAds', 'Messenger', 'Conversion'];
-    const sourceBreakdown = sources.map(src => {
-      const srcLeads = crmLeads.filter(l => l.source === src);
-      
-      // Calculate spend for source
-      let srcSpend = 0;
-      insights.forEach(i => {
-        // Map campaign naming keywords to source
-        const isLeadAds = i.campaignName?.includes('VIDEO') || i.campaignName?.includes('LEADS');
-        const isMsg = i.campaignName?.includes('MSG') || i.campaignName?.includes('MESSENGER');
-        const mappedSrc = isLeadAds ? 'LeadAds' : isMsg ? 'Messenger' : 'Conversion';
-        if (mappedSrc === src) {
-          srcSpend += i.spend;
-        }
-      });
+    // 4. Channel breakdown by AdSet destination_type (DEW-302). Spend and Meta
+    //    leads come from InsightsDaily; QL comes from CRM lead.source when connected.
+    type ChannelBucket = { spend: number; leads: number };
+    const byChannel = new Map<string, ChannelBucket>();
+    for (const i of filteredInsights) {
+      const key = channelForInsight(i, channelCtx) ?? UNKNOWN_CHANNEL_LABEL;
+      const b = byChannel.get(key) ?? { spend: 0, leads: 0 };
+      b.spend += i.spend;
+      b.leads += i.leads;
+      byChannel.set(key, b);
+    }
+    const channelKeys: string[] = [...CHANNELS];
+    const unknown = byChannel.get(UNKNOWN_CHANNEL_LABEL);
+    if (unknown && (unknown.spend > 0 || unknown.leads > 0)) channelKeys.push(UNKNOWN_CHANNEL_LABEL);
 
-      const leadsCount = srcLeads.length;
-      const qlCount = srcLeads.filter(l => ['qualified_lead', 'wl', 'enrolled'].includes(l.leadStatus)).length;
-      const wlCount = srcLeads.filter(l => ['wl', 'enrolled'].includes(l.leadStatus)).length;
-
+    const sourceBreakdown = channelKeys.map(src => {
+      const b = byChannel.get(src) ?? { spend: 0, leads: 0 };
+      const srcCrm = crmLeads.filter(l => l.source === src);
+      const qlCount = srcCrm.filter(l => QL_STATUSES.includes(l.leadStatus)).length;
+      const wlCount = srcCrm.filter(l => WL_STATUSES.includes(l.leadStatus)).length;
       const metrics = calculateMetrics({
-        spend: srcSpend,
+        spend: b.spend,
         impressions: 0, reach: 0, clicks: 0, linkClicks: 0,
-        leads: leadsCount,
+        leads: b.leads,
         qualifiedLeads: qlCount,
-        wlLeads: wlCount
+        wlLeads: wlCount,
       });
-
+      const isKnownChannel = src !== UNKNOWN_CHANNEL_LABEL;
       return {
         source: src,
-        spend: srcSpend,
-        leads: leadsCount,
+        spend: b.spend,
+        leads: b.leads,
         cpl: metrics.cpl,
-        ql: qlCount,
-        cpql: metrics.cpql,
-        wl: wlCount,
-        cpwl: metrics.cpwl,
-        leadToQlRate: metrics.leadToQlRate,
-        qlToWlRate: metrics.qlToWlRate,
+        ql: isKnownChannel ? crmValue(crm.status, qlCount) : null,
+        cpql: isKnownChannel ? crmValue(crm.status, metrics.cpql) : null,
+        wl: isKnownChannel ? crmValue(crm.status, wlCount) : null,
+        cpwl: isKnownChannel ? crmValue(crm.status, metrics.cpwl) : null,
+        leadToQlRate: isKnownChannel ? crmValue(crm.status, metrics.leadToQlRate) : null,
+        qlToWlRate: isKnownChannel ? crmValue(crm.status, metrics.qlToWlRate) : null,
       };
     });
 
-    // 5. Total progress metrics
-    let totalTargetLeads = scopedKpi.targetLeads;
-    let totalTargetQL = scopedKpi.targetQualifiedLeads;
-    let totalTargetWL = scopedKpi.targetWl;
-    let totalTargetBudget = scopedKpi.monthlyBudget;
+    // 5. Totals. Meta Leads come from InsightsDaily (never CrmLead.length).
+    const totalQL = crmLeads.filter(l => QL_STATUSES.includes(l.leadStatus)).length;
+    const totalWL = crmLeads.filter(l => WL_STATUSES.includes(l.leadStatus)).length;
+    const actualQL = crmValue(crm.status, totalQL);
+    const actualWL = crmValue(crm.status, totalWL);
 
-    // Fallbacks
-    if (totalTargetBudget === 0) totalTargetBudget = 100000000;
-    if (totalTargetLeads === 0) totalTargetLeads = 510;
-    if (totalTargetQL === 0) totalTargetQL = 185;
-    if (totalTargetWL === 0) totalTargetWL = 60;
-
-    // Actuals follow the same scope as the targets: all grades by default, only
-    // the filtered grade otherwise.
-    const scopedInsights = gradeFilter
-      ? insights.filter(i => matchesSegmentGrade(adMappingMap.get(i.adId)?.grade))
-      : insights;
-    const scopedCrmLeads = gradeFilter ? crmLeads.filter(l => matchesSegmentGrade(l.grade)) : crmLeads;
-    const totalSpend = scopedInsights.reduce((sum, i) => sum + i.spend, 0);
-    const totalLeads = scopedCrmLeads.length;
-    const totalQL = scopedCrmLeads.filter(l => ['qualified_lead', 'wl', 'enrolled'].includes(l.leadStatus)).length;
-    const totalWL = scopedCrmLeads.filter(l => ['wl', 'enrolled'].includes(l.leadStatus)).length;
-
-    const achievedLeadsPct = (totalLeads / totalTargetLeads) * 100;
     const forecastLeads = Math.round((totalLeads / daysPassed) * daysInMonth);
-    const gapToTarget = Math.max(0, totalTargetLeads - totalLeads);
-    const requiredDailyLeads = Math.max(0, gapToTarget / remainingDays);
-    const budgetRemaining = Math.max(0, totalTargetBudget - totalSpend);
+    const gapToTarget = kpi.targetLeads === null ? null : Math.max(0, kpi.targetLeads - totalLeads);
+    const requiredDailyLeads = gapToTarget === null ? null : Math.max(0, gapToTarget / remainingDays);
+    const budgetRemaining = kpi.monthlyBudget === null ? null : Math.max(0, kpi.monthlyBudget - totalSpend);
 
     // 6. Management Recommendations (Next Actions)
     // Recommendations have no account column: scope by the accounts' campaign/adset/ad Meta IDs
@@ -268,9 +235,10 @@ export async function GET(request: Request) {
       where: {
         status: 'pending',
         ...(scopedObjectIds === null ? {} : { objectId: { in: scopedObjectIds } }),
+        ...(crmConnected ? {} : { recommendationType: { notIn: CRM_DEPENDENT_RECOMMENDATIONS } }),
       },
       orderBy: { date: 'desc' },
-      take: 5
+      take: 5,
     });
 
     const managementActions = recommendations.map((rec: Recommendation) => {
@@ -290,20 +258,30 @@ export async function GET(request: Request) {
     });
 
     return NextResponse.json({
+      crmStatus: crm.status,
+      crmStatusReason: crm.reason,
       kpiProgress: {
-        targetLeads: totalTargetLeads,
+        kpiScope: kpi.scope,
+        targetLeads: kpi.targetLeads,
         actualLeads: totalLeads,
-        achievedLeadsPct,
+        achievedLeadsPct: attainmentPct(totalLeads, kpi.targetLeads),
         forecastLeads,
         gapToTarget,
         requiredDailyLeads,
-        targetQL: totalTargetQL,
-        actualQL: totalQL,
-        targetWL: totalTargetWL,
-        actualWL: totalWL,
-        totalBudget: totalTargetBudget,
+        targetQL: kpi.targetQualifiedLeads,
+        actualQL,
+        qlAttainmentPct: attainmentPct(actualQL, kpi.targetQualifiedLeads),
+        targetWL: kpi.targetWl,
+        actualWL,
+        wlAttainmentPct: attainmentPct(actualWL, kpi.targetWl),
+        totalBudget: kpi.monthlyBudget,
         spend: totalSpend,
+        budgetUsedPct: attainmentPct(totalSpend, kpi.monthlyBudget),
         budgetRemaining,
+        // Cumulative reach (sum of daily per-ad reach), frequency over it.
+        impressions: totalImpressions,
+        reach: totalReach,
+        frequency: totalReach > 0 ? totalImpressions / totalReach : null,
       },
       campusGradePerformance,
       sourceBreakdown,

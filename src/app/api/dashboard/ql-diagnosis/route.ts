@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import { channelForInsight, loadChannelContext } from '@/lib/dashboardData';
 import {
   adAccountWhere,
   filterCrmLeadsByAccount,
@@ -85,7 +86,7 @@ export async function GET(request: Request) {
       return NextResponse.json(emptyResult);
     }
 
-    const insights = await prisma.insightsDaily.findMany({
+    const rawInsights = await prisma.insightsDaily.findMany({
       where: {
         level: 'ad',
         ...adAccountWhere(accountScope),
@@ -95,6 +96,9 @@ export async function GET(request: Request) {
         },
       },
     });
+    // DEW-302: channel from AdSet destination_type (fallback: actionsJson, objective).
+    const channelCtx = await loadChannelContext(prisma, rawInsights);
+    const insights = rawInsights.map(i => ({ ...i, channel: channelForInsight(i, channelCtx) }));
 
     const rawCrmLeads = await prisma.crmLead.findMany({
       where: {

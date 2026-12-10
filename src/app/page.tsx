@@ -51,6 +51,7 @@ interface ConnectionItem {
 
 export default function DashboardPage() {
   const [activeTab, setActiveTab] = React.useState<SidebarTab>('overview');
+  const gradeLocked = activeTab === 'overview' || activeTab === 'executive';
   const [isSidebarOpen, setIsSidebarOpen] = React.useState(true);
   
   // Single-user authentication state
@@ -75,6 +76,8 @@ export default function DashboardPage() {
   const [demoResetEnabled, setDemoResetEnabled] = React.useState(false);
   const [accountsList, setAccountsList] = React.useState<AdAccountOption[]>([]);
   const [gradeOptions, setGradeOptions] = React.useState<string[]>([...CONFIGURED_GRADES]);
+  // Accounts in scope: the selected ones, or every listed account when "all" is selected.
+  const scopedAccountCount = selectedAccountIds.length > 0 ? selectedAccountIds.length : accountsList.length;
 
   // Sync Now Modal state
   interface DailyChunkData {
@@ -396,14 +399,16 @@ export default function DashboardPage() {
       grade,
       source
     };
+    // DEW-304: Overview / Executive KPIs are locked to grade = 'ALL'.
+    const campusLevelFilters = { ...filters, grade: '', accountCount: scopedAccountCount };
 
     switch (activeTab) {
       case 'overview':
-        return <OverviewTab filters={filters} triggerRefresh={triggerRefresh} />;
+        return <OverviewTab filters={campusLevelFilters} triggerRefresh={triggerRefresh} />;
       case 'executive':
         return (
           <ExecutiveTab 
-            filters={{ accountIds: accountIdsParam, dateFrom, dateTo, grade }} 
+            filters={campusLevelFilters} 
             currentRole="admin" 
             triggerRefresh={triggerRefresh}
             onRefresh={() => setTriggerRefresh(prev => prev + 1)}
@@ -451,7 +456,7 @@ export default function DashboardPage() {
       case 'diagnosis':
         return <DiagnosisTab filters={filters} triggerRefresh={triggerRefresh} />;
       default:
-        return <OverviewTab filters={filters} triggerRefresh={triggerRefresh} />;
+        return <OverviewTab filters={campusLevelFilters} triggerRefresh={triggerRefresh} />;
     }
   };
 
@@ -624,13 +629,18 @@ export default function DashboardPage() {
               </select>
             </div>
 
-            {/* Grade Selector */}
-            <div className="flex items-center space-x-1.5 bg-slate-900/50 border border-slate-800/60 rounded-xl px-3 py-1.5">
+            {/* Grade Selector — disabled on Overview / Executive (KPI locked to grade = 'ALL', DEW-304) */}
+            <div
+              className={`flex items-center space-x-1.5 bg-slate-900/50 border border-slate-800/60 rounded-xl px-3 py-1.5 ${gradeLocked ? 'opacity-50' : ''}`}
+              title={gradeLocked ? 'KPI trên Overview / Executive tính theo cấp cơ sở & toàn hệ thống (grade = ALL). Bộ lọc khối tạm hoãn.' : undefined}
+            >
               <span className="text-3xs text-slate-400 font-bold">Grade:</span>
               <select 
-                value={grade}
+                value={gradeLocked ? '' : grade}
                 onChange={e => setGrade(e.target.value)}
-                className="bg-transparent border-0 text-slate-200 text-3xs font-semibold focus:outline-none"
+                disabled={gradeLocked}
+                aria-label="Lọc theo khối"
+                className="bg-transparent border-0 text-slate-200 text-3xs font-semibold focus:outline-none disabled:cursor-not-allowed"
               >
                 <option value="" className="bg-slate-900">Tất cả khối</option>
                 {gradeOptions.map(g => (

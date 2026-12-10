@@ -257,3 +257,82 @@ export function summarizeCampusKpiAllocation<T extends ScopedKpiTargetLike>(para
       (unallocatedQualifiedLeads !== null && unallocatedQualifiedLeads < 0),
   };
 }
+
+// ---------------------------------------------------------------------------
+// DEW-304: dashboard KPI targets (overview / executive)
+// ---------------------------------------------------------------------------
+
+/** Campus value of an optional system-wide summary row in KpiTarget. */
+export const SYSTEM_SCOPE_CAMPUS = 'ALL';
+/** UI subtext when no KPI target exists for the selection. */
+export const KPI_NOT_SET_LABEL = 'Chưa đặt KPI';
+
+export type DashboardKpiScope = 'campus' | 'system_row' | 'campus_sum' | 'none';
+
+export interface DashboardKpiTarget {
+  /** null when no KpiTarget row matches (never a fabricated default). */
+  targetLeads: number | null;
+  targetQualifiedLeads: number | null;
+  targetWl: number | null;
+  monthlyBudget: number | null;
+  scope: DashboardKpiScope;
+  matchedTargets: ScopedKpiTargetLike[];
+}
+
+/**
+ * Dashboard KPI targets are locked to grade = 'ALL' (per-grade targets are deferred).
+ *  - Campus selected: that campus' official ALL/ALL row(s).
+ *  - System-wide: a campus = 'ALL' summary row wins when it exists; otherwise the
+ *    individual campus rows are summed. The two are never added together.
+ *  - Nothing matches: every target is null (UI shows "Chưa đặt KPI").
+ */
+export function resolveDashboardKpiTarget<T extends ScopedKpiTargetLike>(params: {
+  kpiTargets: T[];
+  campus?: string;
+  sourceFilter?: string;
+}): DashboardKpiTarget {
+  const campusWide = params.kpiTargets.filter(k => isCampusWideGrade(k.grade));
+  const isSystemRow = (k: T) => k.campus.trim().toUpperCase() === SYSTEM_SCOPE_CAMPUS;
+
+  let scope: DashboardKpiScope;
+  let rows: T[];
+  if (params.campus) {
+    scope = 'campus';
+    rows = campusWide.filter(k => k.campus === params.campus);
+  } else {
+    const systemRows = campusWide.filter(isSystemRow);
+    if (systemRows.length > 0) {
+      scope = 'system_row';
+      rows = systemRows;
+    } else {
+      scope = 'campus_sum';
+      rows = campusWide.filter(k => !isSystemRow(k));
+    }
+  }
+
+  const resolved = resolveScopedKpiTargets({ kpiTargets: rows, sourceFilter: params.sourceFilter });
+  if (!resolved.hasAnyTarget) {
+    return {
+      targetLeads: null,
+      targetQualifiedLeads: null,
+      targetWl: null,
+      monthlyBudget: null,
+      scope: 'none',
+      matchedTargets: [],
+    };
+  }
+  return {
+    targetLeads: resolved.targetLeads,
+    targetQualifiedLeads: resolved.targetQualifiedLeads,
+    targetWl: resolved.targetWl,
+    monthlyBudget: resolved.monthlyBudget,
+    scope,
+    matchedTargets: resolved.matchedTargets,
+  };
+}
+
+/** actual / target * 100, or null when the target is missing or 0. */
+export function attainmentPct(actual: number | null, target: number | null): number | null {
+  if (actual === null || target === null || target <= 0) return null;
+  return (actual / target) * 100;
+}

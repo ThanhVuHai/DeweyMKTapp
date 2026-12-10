@@ -90,6 +90,7 @@ model AdSet {
   adsetId          String         @unique
   adsetName        String
   optimizationGoal String?
+  destinationType  String?        // Meta destination_type (MESSENGER, ON_AD, WEBSITE, ...) — channel classification
   billingEvent     String?
   bidStrategy      String?
   dailyBudget      Float?

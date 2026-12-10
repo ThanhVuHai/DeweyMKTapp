@@ -97,6 +97,7 @@ export interface MetaAdSetRecord {
   campaign_id?: string;
   name?: string;
   optimization_goal?: string;
+  destination_type?: string;
   billing_event?: string;
   bid_strategy?: string;
   daily_budget?: string;
@@ -1485,13 +1486,42 @@ export class MetaApiService {
   }
 
   /**
+   * Read-only batch lookup of Graph objects by ID (`GET /?ids=a,b,c&fields=...`).
+   * Meta accepts at most 50 IDs per request, so IDs are chunked. Objects missing from
+   * the response (deleted / no permission) are simply absent from the returned map.
+   */
+  public static async getObjectsByIds<T extends { id?: string }>(
+    ids: string[],
+    fields: string,
+    connection: MetaConnectionParam,
+    options: RequestRetryOptions = {}
+  ): Promise<Map<string, T>> {
+    const unique = Array.from(new Set(ids.filter(Boolean)));
+    const result = new Map<string, T>();
+    for (let i = 0; i < unique.length; i += 50) {
+      const chunk = unique.slice(i, i + 50);
+      const data = await this.requestMetaAPIWithRetry<Record<string, unknown>>(
+        '',
+        connection,
+        { ids: chunk.join(','), fields },
+        options
+      );
+      for (const id of chunk) {
+        const obj = data?.[id];
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) result.set(id, obj as T);
+      }
+    }
+    return result;
+  }
+
+  /**
    * Fetch list of Ad Sets in an Account
    */
   public static async getAdSets(adAccountId: string, connection: MetaConnectionParam): Promise<MetaAdSetRecord[]> {
     const normalizedId = normalizeAdAccountId(adAccountId);
     let results: MetaAdSetRecord[] = [];
     const response = await this.requestMetaAPI<{ data?: MetaAdSetRecord[] }>(`${normalizedId}/adsets`, connection, {
-      fields: 'id,campaign_id,name,optimization_goal,billing_event,bid_strategy,daily_budget,lifetime_budget,targeting,status,effective_status,start_time,end_time',
+      fields: 'id,campaign_id,name,optimization_goal,destination_type,billing_event,bid_strategy,daily_budget,lifetime_budget,targeting,status,effective_status,start_time,end_time',
       limit: '100',
     });
     if (response.data) results = response.data;
@@ -1578,7 +1608,7 @@ export class MetaApiService {
     const normalizedId = normalizeAdAccountId(adAccountId);
     const endpoint = `${normalizedId}/adsets`;
     const params: Record<string, string> = {
-      fields: 'id,campaign_id,name,optimization_goal,billing_event,bid_strategy,daily_budget,lifetime_budget,targeting,status,effective_status,start_time,end_time',
+      fields: 'id,campaign_id,name,optimization_goal,destination_type,billing_event,bid_strategy,daily_budget,lifetime_budget,targeting,status,effective_status,start_time,end_time',
     };
 
     return this.fetchPaginatedMetaAPI<MetaAdSetRecord>(endpoint, connection, params, options);

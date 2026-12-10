@@ -39,6 +39,11 @@ export interface BriefInsightInput {
   reach: number;
   clicks: number;
   leads: number;
+  /**
+   * Conversion channel resolved from AdSet destination_type (DEW-302), or null when
+   * unknown. When omitted (legacy callers) the campaign-name heuristic is used.
+   */
+  channel?: string | null;
 }
 
 export interface BriefCrmLeadInput {
@@ -374,6 +379,16 @@ export function resolveCrmCoverage(params: {
   return 'unknown';
 }
 
+/** Label for insights whose channel could not be determined (never guessed). */
+export const UNKNOWN_SOURCE = 'Chưa xác định';
+
+/** Channel of an insight row: resolved channel when provided, legacy heuristic otherwise. */
+export function resolveInsightSource(i: { campaignName: string; channel?: string | null }): string {
+  if (i.channel !== undefined) return i.channel ?? UNKNOWN_SOURCE;
+  return inferSourceFromCampaignName(i.campaignName);
+}
+
+/** @deprecated Legacy keyword heuristic; only used when no resolved channel is supplied. */
 export function inferSourceFromCampaignName(campaignName: string): string {
   const upper = (campaignName || '').toUpperCase();
   if (upper.includes('VIDEO') || upper.includes('LEADS') || upper.includes('LEADADS')) return 'LeadAds';
@@ -581,11 +596,11 @@ export function computeMorningBriefDiagnosis(params: ComputeMorningBriefParams):
 
   const crmLeads = dedupeById(rawCrmLeads);
 
-  const matchInsightFilters = (adId: string, campaignName: string) => {
+  const matchInsightFilters = (adId: string, campaignName: string, channel?: string | null) => {
     const mapping = adMap.get(adId);
     if (campusFilter && (!mapping || mapping.campus !== campusFilter)) return false;
     if (gradeFilter && (!mapping || mapping.grade !== gradeFilter)) return false;
-    if (sourceFilter && inferSourceFromCampaignName(campaignName) !== sourceFilter) return false;
+    if (sourceFilter && resolveInsightSource({ campaignName, channel }) !== sourceFilter) return false;
     return true;
   };
 
@@ -597,10 +612,10 @@ export function computeMorningBriefDiagnosis(params: ComputeMorningBriefParams):
   };
 
   const currentInsights = insights.filter(
-    i => inDateRange(i.date, start, end) && matchInsightFilters(i.adId, i.campaignName)
+    i => inDateRange(i.date, start, end) && matchInsightFilters(i.adId, i.campaignName, i.channel)
   );
   const historicalInsights = insights.filter(
-    i => inDateRange(i.date, histStart, histEnd) && matchInsightFilters(i.adId, i.campaignName)
+    i => inDateRange(i.date, histStart, histEnd) && matchInsightFilters(i.adId, i.campaignName, i.channel)
   );
 
   // CRM Leads created in period (distinct eligible CRM leads deduplicated by normalized phone + creation date)
@@ -1026,7 +1041,7 @@ export function computeMorningBriefDiagnosis(params: ComputeMorningBriefParams):
     const mapping = adMap.get(i.adId);
     const campus = mapping?.campus || 'unattributed';
     const grade = mapping?.grade || 'unattributed';
-    const source = inferSourceFromCampaignName(i.campaignName);
+    const source = resolveInsightSource(i);
     const key = getSegmentKey(campus, grade, source);
     if (!segmentMap.has(key)) {
       segmentMap.set(key, {

@@ -1,8 +1,12 @@
 'use client';
 
 import React from 'react';
-import { Search, Download, Sparkles, ChevronRight, X, MessageSquare, Clipboard, Eye, Play, ShieldAlert, LineChart as ChartIcon } from 'lucide-react';
-import { formatVND, formatPercent } from '@/lib/metrics';
+import { Search, Download, Sparkles, ChevronRight, X, MessageSquare, Clipboard, Eye, Play, ShieldAlert, LineChart as ChartIcon, ImageOff } from 'lucide-react';
+import { formatVND, formatPercent, formatNumber } from '@/lib/metrics';
+import { crmStatusLabel, type CrmStatus } from '@/lib/crmStatus';
+import { CTR_SAMPLING_LABEL, FALLBACK_BENCHMARK_CTR, type BenchmarkSource } from '@/lib/ctrBenchmark';
+import { FREQUENCY_TOOLTIP, REACH_LABEL, REACH_TOOLTIP } from '@/lib/reachCopy';
+import { InfoTip, NAValue } from '@/components/ui/MetricState';
 
 interface OptimizationTabProps {
   filters: {
@@ -23,14 +27,22 @@ export interface OptimizationItem {
   budget: number | null;
   leads: number;
   cpl: number | null;
-  ql: number;
+  /** CRM-derived; null (N/A) unless crmStatus is CONNECTED. */
+  ql: number | null;
   cpql: number | null;
-  wl: number;
+  wl: number | null;
   cpwl: number | null;
+  crmStatus: CrmStatus;
   impressions: number;
+  /** Cumulative reach (sum of daily reach). */
   reach: number;
-  frequency: number;
+  frequency: number | null;
   ctr: number;
+  /** % variance vs the 14-day account/objective benchmark; null while sampling (< 1,000 impressions). */
+  ctrVsBenchmark: number | null;
+  benchmarkCtr: number;
+  benchmarkSource: BenchmarkSource;
+  ctrSampling: boolean;
   cpc: number | null;
   cpm: number;
   landingPageViews: number;
@@ -52,7 +64,33 @@ export interface OptimizationItem {
     offer?: string | null;
     note?: string | null;
   } | null;
+  /** Real Meta creative (ad level only); null when not synced yet. */
+  creative?: {
+    title: string | null;
+    body: string | null;
+    thumbnailUrl: string | null;
+    imageUrl: string | null;
+    callToActionType: string | null;
+    linkUrl: string | null;
+    videoId: string | null;
+  } | null;
   lastUpdated: string | Date;
+}
+
+function CtrBenchmarkCell({ item }: { item: OptimizationItem }) {
+  if (item.ctrVsBenchmark === null) {
+    return <NAValue subtext={CTR_SAMPLING_LABEL} className="items-center" />;
+  }
+  const v = item.ctrVsBenchmark;
+  const color = v >= 10 ? 'text-emerald-400' : v <= -20 ? 'text-rose-400' : v < 0 ? 'text-amber-400' : 'text-slate-300';
+  return (
+    <span className="inline-flex flex-col items-center leading-tight">
+      <span className={`font-bold ${color}`}>{v > 0 ? '+' : ''}{v.toFixed(0)}%</span>
+      <span className="text-3xs text-slate-500">
+        BM {item.benchmarkCtr.toFixed(2)}%{item.benchmarkSource === 'FALLBACK' ? '*' : ''}
+      </span>
+    </span>
+  );
 }
 
 type TabLevel = 'campaign' | 'adset' | 'ad';
@@ -193,7 +231,7 @@ export default function OptimizationTab({ filters, triggerRefresh }: Optimizatio
       item.ctr.toFixed(2),
       item.cpc !== null ? item.cpc.toFixed(0) : 'N/A',
       item.cpm.toFixed(0),
-      item.frequency.toFixed(2),
+      item.frequency !== null ? item.frequency.toFixed(2) : 'N/A',
       item.recommendation,
     ]);
 
@@ -305,9 +343,20 @@ export default function OptimizationTab({ filters, triggerRefresh }: Optimizatio
                   <th className="py-4.5 px-6 font-semibold text-right">Leads</th>
                   <th className="py-4.5 px-6 font-semibold text-right">CPL</th>
                   <th className="py-4.5 px-6 font-semibold text-right">CTR</th>
+                  <th className="py-4.5 px-6 font-semibold text-center">
+                    <span className="inline-flex items-center gap-1">
+                      CTR vs Benchmark
+                      <InfoTip text={`So với CTR có trọng số 14 ngày gần nhất của cùng tài khoản & mục tiêu chiến dịch (SUM clicks / SUM impressions). Cần ≥ 1.000 impressions trong kỳ; tài khoản < 10.000 impressions/14 ngày dùng benchmark mặc định ${FALLBACK_BENCHMARK_CTR}% (đánh dấu *).`} />
+                    </span>
+                  </th>
                   <th className="py-4.5 px-6 font-semibold text-right">CPM</th>
-                  <th className="py-4.5 px-6 font-semibold text-right">Tần suất</th>
-                  <th className="py-4.5 px-6 font-semibold text-center">Xu hướng (3d)</th>
+                  <th className="py-4.5 px-6 font-semibold text-right">
+                    <span className="inline-flex items-center gap-1">{REACH_LABEL}<InfoTip text={REACH_TOOLTIP} /></span>
+                  </th>
+                  <th className="py-4.5 px-6 font-semibold text-right">
+                    <span className="inline-flex items-center gap-1">Tần suất<InfoTip text={FREQUENCY_TOOLTIP} /></span>
+                  </th>
+                  <th className="py-4.5 px-6 font-semibold text-center">Chi tiêu (3d)</th>
                   <th className="py-4.5 px-6 font-semibold"></th>
                 </tr>
               </thead>
@@ -332,8 +381,10 @@ export default function OptimizationTab({ filters, triggerRefresh }: Optimizatio
                     <td className="py-4 px-6 text-right font-bold text-slate-200">{item.leads}</td>
                     <td className="py-4 px-6 text-right text-indigo-400 font-extrabold">{formatVND(item.cpl)}</td>
                     <td className="py-4 px-6 text-right">{formatPercent(item.ctr)}</td>
+                    <td className="py-4 px-6 text-center"><CtrBenchmarkCell item={item} /></td>
                     <td className="py-4 px-6 text-right text-slate-500">{formatVND(item.cpm)}</td>
-                    <td className="py-4 px-6 text-right">{item.frequency.toFixed(2)}</td>
+                    <td className="py-4 px-6 text-right">{formatNumber(item.reach)}</td>
+                    <td className="py-4 px-6 text-right">{item.frequency !== null ? item.frequency.toFixed(2) : 'N/A'}</td>
                     <td className="py-4 px-6 text-center">
                       <span className={`font-bold ${item.trend3Days > 10 ? 'text-rose-400' : item.trend3Days < -10 ? 'text-emerald-400' : 'text-slate-400'}`}>
                         {item.trend3Days > 0 ? `+${item.trend3Days.toFixed(0)}%` : `${item.trend3Days.toFixed(0)}%`}
@@ -405,12 +456,32 @@ export default function OptimizationTab({ filters, triggerRefresh }: Optimizatio
                     <span className="font-extrabold text-slate-300 block pt-1">{formatVND(selectedItem.spend)}</span>
                   </div>
                   <div className="bg-slate-950/30 p-3 rounded-xl border border-slate-850">
-                    <span className="text-slate-500 text-3xs block">LEADS</span>
+                    <span className="text-slate-500 text-3xs block">META LEADS</span>
                     <span className="font-extrabold text-slate-300 block pt-1">{selectedItem.leads}</span>
                   </div>
                   <div className="bg-slate-950/30 p-3 rounded-xl border border-slate-850">
                     <span className="text-slate-500 text-3xs block">CPL</span>
                     <span className="font-extrabold text-indigo-400 block pt-1">{formatVND(selectedItem.cpl)}</span>
+                  </div>
+                  <div className="bg-slate-950/30 p-3 rounded-xl border border-slate-850">
+                    <span className="text-slate-500 text-3xs block">QL / CPQL</span>
+                    <span className="font-extrabold text-slate-300 block pt-1">
+                      {selectedItem.ql !== null ? `${selectedItem.ql} / ${formatVND(selectedItem.cpql)}` : (
+                        <NAValue subtext={crmStatusLabel(selectedItem.crmStatus)} tone={selectedItem.crmStatus === 'IMPORT_ERROR' ? 'warning' : 'muted'} className="items-center" />
+                      )}
+                    </span>
+                  </div>
+                  <div className="bg-slate-950/30 p-3 rounded-xl border border-slate-850">
+                    <span className="text-slate-500 text-3xs block">CTR / BENCHMARK</span>
+                    <span className="font-extrabold text-slate-300 block pt-1">
+                      {formatPercent(selectedItem.ctr)} / {selectedItem.benchmarkCtr.toFixed(2)}%
+                    </span>
+                    <span className="block pt-0.5"><CtrBenchmarkCell item={selectedItem} /></span>
+                  </div>
+                  <div className="bg-slate-950/30 p-3 rounded-xl border border-slate-850">
+                    <span className="text-slate-500 text-3xs block">IMPRESSIONS</span>
+                    <span className="font-extrabold text-slate-300 block pt-1">{formatNumber(selectedItem.impressions)}</span>
+                    {selectedItem.ctrSampling && <span className="text-3xs text-slate-500 block">{CTR_SAMPLING_LABEL} (&lt; 1.000)</span>}
                   </div>
                 </div>
               </div>
@@ -421,27 +492,51 @@ export default function OptimizationTab({ filters, triggerRefresh }: Optimizatio
                   <h4 className="font-bold text-xs text-slate-300 flex items-center">
                     <Eye className="w-4 h-4 text-indigo-400 mr-2" /> Mẫu thiết kế quảng cáo (Creative Preview)
                   </h4>
-                  <div className="bg-slate-950/40 border border-slate-850 rounded-2xl overflow-hidden p-4 flex gap-4 items-start">
-                    <div className="w-24 h-24 bg-slate-800 rounded-lg shrink-0 flex items-center justify-center overflow-hidden border border-slate-700">
-                      {selectedItem.contentMapping?.format === 'VIDEO' ? (
-                        <div className="relative w-full h-full flex items-center justify-center bg-slate-900">
-                          <Play className="w-6 h-6 text-white opacity-60 absolute" />
-                          <span className="text-4xs text-slate-500 absolute bottom-1">VIDEO MOCK</span>
+                  {selectedItem.creative ? (
+                    <div className="bg-slate-950/40 border border-slate-850 rounded-2xl overflow-hidden p-4 flex gap-4 items-start">
+                      <div className="w-24 h-24 bg-slate-800 rounded-lg shrink-0 flex items-center justify-center overflow-hidden border border-slate-700 relative">
+                        {selectedItem.creative.thumbnailUrl || selectedItem.creative.imageUrl ? (
+                          // Meta CDN URLs are signed and short-lived; a plain <img> avoids proxying them.
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={(selectedItem.creative.thumbnailUrl || selectedItem.creative.imageUrl) as string}
+                            alt={selectedItem.creative.title || selectedItem.name}
+                            className="w-full h-full object-cover"
+                            referrerPolicy="no-referrer"
+                          />
+                        ) : (
+                          <ImageOff className="w-6 h-6 text-slate-600" />
+                        )}
+                        {selectedItem.creative.videoId && (
+                          <Play className="w-6 h-6 text-white opacity-80 absolute drop-shadow" />
+                        )}
+                      </div>
+                      <div className="space-y-2 text-xs flex-1 min-w-0">
+                        <span className="font-bold text-slate-200 block break-words">
+                          {selectedItem.creative.title || <span className="text-slate-500 italic font-normal">(Không có tiêu đề)</span>}
+                        </span>
+                        <p className="text-slate-400 text-3xs leading-relaxed line-clamp-4 whitespace-pre-line">
+                          {selectedItem.creative.body || <span className="italic text-slate-500">(Không có nội dung văn bản)</span>}
+                        </p>
+                        <div className="flex flex-wrap gap-2 items-center">
+                          {selectedItem.creative.callToActionType && (
+                            <span className="px-2 py-0.5 text-4xs font-bold rounded-md bg-indigo-500/10 text-indigo-300 border border-indigo-500/20">
+                              CTA: {selectedItem.creative.callToActionType}
+                            </span>
+                          )}
+                          {selectedItem.creative.linkUrl && (
+                            <span className="text-4xs text-indigo-400 font-mono truncate max-w-[220px]" title={selectedItem.creative.linkUrl}>
+                              {selectedItem.creative.linkUrl}
+                            </span>
+                          )}
                         </div>
-                      ) : (
-                        <div className="w-full h-full bg-slate-950 flex items-center justify-center text-slate-600 text-3xs">
-                          MOCK IMAGE
-                        </div>
-                      )}
+                      </div>
                     </div>
-                    <div className="space-y-2 text-xs flex-1">
-                      <span className="font-bold text-slate-200 block">Tuyển sinh hệ chuẩn quốc tế</span>
-                      <p className="text-slate-400 text-3xs leading-relaxed line-clamp-3">
-                        Học tập tại Dewey School giúp con phát triển toàn diện, tự tin hòa nhập toàn cầu. Đăng ký tham quan campus nhận ưu đãi đặc biệt ngay hôm nay!
-                      </p>
-                      <span className="text-4xs text-indigo-400 block font-bold font-mono">Link: dewey.edu.vn/admissions</span>
+                  ) : (
+                    <div className="bg-slate-950/30 border border-dashed border-slate-800 rounded-2xl p-4 text-3xs text-slate-500">
+                      Chưa có dữ liệu creative cho quảng cáo này. Creative được đồng bộ từ Meta ở lần Sync tiếp theo.
                     </div>
-                  </div>
+                  )}
                 </div>
               )}
 

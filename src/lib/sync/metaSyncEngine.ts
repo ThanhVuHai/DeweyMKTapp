@@ -11,6 +11,7 @@ import { assertDatabaseIsolation } from './preflightGuard';
 import { Logger, LogContext, generateCorrelationId } from '@/lib/logger';
 import { CheckpointManager } from './checkpointManager';
 import { reclassifyContentMappings, type ReclassifyResult } from '@/lib/classification/contentMappingSync';
+import { enrichStructureMetadata, type StructureEnrichmentResult } from './structureEnrichment';
 
 export interface SyncOptions {
   adAccountId: string;
@@ -1251,6 +1252,32 @@ export class MetaSyncEngine {
         ? null
         : `Đồng bộ hoàn tất ${finalStatus.toUpperCase()}: ${successfulDates.length}/${totalDates} ngày thành công, ${failedDates.length} ngày lỗi, ${unprocessedDates.length} ngày chưa xử lý.${failedDates.length > 0 ? ` Lỗi tiêu biểu: ${failedDates[0].error}` : ''}`;
 
+      // Structure enrichment (read-only Graph GETs): adset destination_type, campaign
+      // objective and ad creatives. Skipped when the time budget is nearly exhausted;
+      // failures are logged and never fail the data sync.
+      let enrichment: StructureEnrichmentResult | null = null;
+      if (finalStatus !== 'failed' && remainingBudgetMs() > 15_000) {
+        const tEnrichStart = Date.now();
+        try {
+          enrichment = await enrichStructureMetadata(prisma, {
+            connection,
+            dbAdAccountId: dbAdAccount.id,
+            adsetIds: Array.from(distinctAdSets.keys()),
+            campaignIds: Array.from(distinctCampaigns.keys()),
+            adIds: Array.from(distinctAds.keys()),
+          });
+          timings['structureEnrichmentMs'] = Date.now() - tEnrichStart;
+        } catch (enrichError: unknown) {
+          await Logger.warn(
+            'SYNC_ENGINE',
+            'StructureEnrichmentFailed',
+            `Bổ sung destination_type/objective/creative thất bại: ${enrichError instanceof Error ? enrichError.message : String(enrichError)}`,
+            ctx,
+            { stage: 'structure_enrichment', actor }
+          );
+        }
+      }
+
       // V1 auto-classification (campus from campaign name, content code from ad name).
       // Batched over this account's Ads; isManual mappings are never touched, and a
       // renamed UNMAPPED campaign is re-classified here. Classification failures are
@@ -1319,6 +1346,7 @@ export class MetaSyncEngine {
             totalClicks: grandTotalClicks,
             recoveredFromCheckpointCount,
             classification,
+            enrichment,
           },
         }
       );

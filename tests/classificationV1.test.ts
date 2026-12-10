@@ -7,10 +7,6 @@ import {
   V1_CAMPUSES,
 } from '../src/lib/classification/v1';
 import { reclassifyContentMappings } from '../src/lib/classification/contentMappingSync';
-import { prisma } from '../src/lib/db';
-import { SINGLE_USER_PASSWORD } from '../src/lib/auth';
-import { GET as overviewGET } from '../src/app/api/dashboard/overview/route';
-import { GET as executiveGET } from '../src/app/api/dashboard/executive/route';
 
 // ---------------------------------------------------------------------------
 // DEW-201: campus detection from the CAMPAIGN name
@@ -244,109 +240,8 @@ test('V1 sweep: nothing to write -> no transaction', async () => {
   assert.equal(r.skippedManual, 1);
 });
 
-// ---------------------------------------------------------------------------
-// DEW-203: overview / executive never sum the campus 'ALL' row with grade rows
-// ---------------------------------------------------------------------------
-
-const KPI_ROWS = [
-  { campus: 'CG', grade: 'ALL', source: 'ALL', targetLeads: 300, targetQualifiedLeads: 150, targetWl: 30, monthlyBudget: 90_000_000 },
-  { campus: 'CG', grade: 'G1', source: 'ALL', targetLeads: 100, targetQualifiedLeads: 50, targetWl: 10, monthlyBudget: 30_000_000 },
-  { campus: 'CG', grade: 'G6', source: 'ALL', targetLeads: 10, targetQualifiedLeads: 5, targetWl: 1, monthlyBudget: 3_000_000 },
-  { campus: 'HO', grade: 'ALL', source: 'ALL', targetLeads: 40, targetQualifiedLeads: 20, targetWl: 4, monthlyBudget: 12_000_000 },
-];
-
-const INSIGHT_ROW = {
-  date: new Date('2026-12-05T00:00:00.000Z'),
-  adAccountId: 'acc-1',
-  campaignId: 'c1',
-  campaignName: 'X_DEWEYCG_Y',
-  adsetId: 's1',
-  adsetName: 'S',
-  adId: 'ad1',
-  adName: 'C1_A_N',
-  level: 'ad',
-  spend: 1000,
-  impressions: 100,
-  reach: 50,
-  clicks: 5,
-  linkClicks: 4,
-  leads: 1,
-  landingPageViews: 0,
-  video3sViews: 0,
-  videoThruplay: 0,
-};
-
-type KpiWhere = { grade?: { equals: string; mode?: string } | string; campus?: string; source?: string };
-
-async function withStubbedDashboardDb<T>(fn: (kpiCalls: KpiWhere[]) => Promise<T>): Promise<T> {
-  const kpiCalls: KpiWhere[] = [];
-  const stubs: Array<[Record<string, unknown>, string, unknown]> = [
-    [prisma.kpiTarget as unknown as Record<string, unknown>, 'findMany', async (args: { where: KpiWhere }) => {
-      kpiCalls.push(args.where);
-      const g = args.where.grade;
-      const wanted = typeof g === 'string' ? g : g?.equals;
-      return KPI_ROWS.filter(r =>
-        (!wanted || r.grade.toUpperCase() === wanted.toUpperCase()) &&
-        (!args.where.campus || r.campus === args.where.campus) &&
-        (!args.where.source || r.source === args.where.source)
-      );
-    }],
-    // One unmapped insight row so the overview does not short-circuit to its empty state.
-    [prisma.insightsDaily as unknown as Record<string, unknown>, 'findMany', async () => [INSIGHT_ROW]],
-    [prisma.ad as unknown as Record<string, unknown>, 'findMany', async () => []],
-    [prisma.crmLead as unknown as Record<string, unknown>, 'findMany', async () => []],
-    [prisma.recommendation as unknown as Record<string, unknown>, 'findMany', async () => []],
-  ];
-  const originals = stubs.map(([obj, key]) => obj[key]);
-  stubs.forEach(([obj, key, impl]) => { obj[key] = impl; });
-  try {
-    return await fn(kpiCalls);
-  } finally {
-    stubs.forEach(([obj, key], i) => { obj[key] = originals[i]; });
-  }
-}
-
-const auth = { Authorization: `Bearer ${SINGLE_USER_PASSWORD}` };
-const DATES = 'dateFrom=2026-12-01&dateTo=2026-12-10';
-
-test('DEW-203 overview: no grade filter reads only grade=ALL (no ALL + grade double count)', async () => {
-  await withStubbedDashboardDb(async kpiCalls => {
-    const res = await overviewGET(new Request(`http://x/api/dashboard/overview?${DATES}&campus=CG`, { headers: auth }));
-    assert.equal(res.status, 200);
-    const body = await res.json();
-    assert.equal(body.summary.targetLeads, 300, 'CG official only, not 300+100+10');
-    assert.equal(body.summary.targetQL, 150);
-    assert.equal(body.summary.targetBudget, 90_000_000);
-    assert.deepEqual(kpiCalls[0].grade, { equals: 'ALL', mode: 'insensitive' });
-  });
-});
-
-test('DEW-203 overview: grade filter reads only that grade', async () => {
-  await withStubbedDashboardDb(async kpiCalls => {
-    const res = await overviewGET(new Request(`http://x/api/dashboard/overview?${DATES}&campus=CG&grade=G1`, { headers: auth }));
-    const body = await res.json();
-    assert.equal(body.summary.targetLeads, 100);
-    assert.equal(body.summary.targetQL, 50);
-    assert.deepEqual(kpiCalls[0].grade, { equals: 'G1', mode: 'insensitive' });
-  });
-});
-
-test('DEW-203 executive: totals use campus ALL rows only; grade filter uses that grade', async () => {
-  await withStubbedDashboardDb(async () => {
-    const all = await (await executiveGET(new Request(`http://x/api/dashboard/executive?${DATES}`, { headers: auth }))).json();
-    assert.equal(all.kpiProgress.targetLeads, 340, 'CG 300 + HO 40, grade rows excluded');
-    assert.equal(all.kpiProgress.targetQL, 170);
-    const segments = all.campusGradePerformance as Array<{ campus: string; grade: string; targetLeads: number }>;
-    assert.deepEqual(
-      segments.map(s => [s.campus, s.grade, s.targetLeads]).sort(),
-      [['CG', 'ALL', 300], ['HO', 'ALL', 40]]
-    );
-
-    const g6 = await (await executiveGET(new Request(`http://x/api/dashboard/executive?${DATES}&grade=G6`, { headers: auth }))).json();
-    assert.equal(g6.kpiProgress.targetLeads, 10);
-    assert.equal(g6.kpiProgress.targetQL, 5);
-  });
-});
+// DEW-203 route checks were superseded by DEW-304 (grade locked to 'ALL');
+// see tests/sprint3.test.ts.
 
 // ---------------------------------------------------------------------------
 // DEW-105: overall status from per-account preflight results

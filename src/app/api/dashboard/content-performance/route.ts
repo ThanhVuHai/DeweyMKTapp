@@ -136,6 +136,8 @@ export async function GET(request: Request) {
           name: g.key,
           spend: g.spend,
           impressions: g.impressions,
+          // Cumulative reach (sum of daily per-ad reach); frequency is computed over it.
+          reach: g.reach,
           leads: g.leads,
           cpl: metrics.cpl,
           ctr: metrics.ctr,

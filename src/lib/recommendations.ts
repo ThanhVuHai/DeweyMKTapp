@@ -1,4 +1,5 @@
 import { calculateMetrics } from './metrics';
+import type { CrmStatus } from './crmStatus';
 
 export interface AdBenchmarkConfig {
   minTestSpend: number;       // e.g. 1000000 VND
@@ -48,6 +49,13 @@ export interface ObjectInsights {
   ctrTrend3Days?: number; // percent change (e.g., -25 means -25% drop)
   cpcTrend3Days?: number; // percent change
   cplTrend3Days?: number; // percent change
+  /** % variance of CTR vs the 14-day account/objective benchmark (null while sampling). */
+  ctrVsBenchmark?: number | null;
+  /**
+   * CRM state for the period. When provided and not CONNECTED, CRM-based rules
+   * (lead quality, sales follow-up, CPQL) are disabled instead of reading 0 QL.
+   */
+  crmStatus?: CrmStatus;
 }
 
 export interface GeneratedRecommendation {
@@ -63,7 +71,7 @@ export interface GeneratedRecommendation {
     leads: number;
     cpl: number | null;
     ctr: number;
-    frequency: number;
+    frequency: number | null;
     cpql?: number | null;
     leadToQlRate?: number;
     qlToWlRate?: number;
@@ -78,6 +86,11 @@ export function generateRecommendationForObject(
   obj: ObjectInsights,
   benchmark: AdBenchmarkConfig = DEFAULT_BENCHMARK
 ): GeneratedRecommendation {
+  // CRM figures are only trusted when CRM is connected for the period.
+  const crmTrusted = obj.crmStatus === undefined || obj.crmStatus === 'CONNECTED';
+  const qualifiedLeadsInput = crmTrusted ? obj.qualifiedLeads : undefined;
+  const wlLeadsInput = crmTrusted ? obj.wlLeads : undefined;
+
   const metrics = calculateMetrics({
     spend: obj.spend,
     impressions: obj.impressions,
@@ -85,11 +98,12 @@ export function generateRecommendationForObject(
     clicks: obj.clicks,
     linkClicks: obj.linkClicks,
     leads: obj.leads,
-    qualifiedLeads: obj.qualifiedLeads || 0,
-    wlLeads: obj.wlLeads || 0,
+    qualifiedLeads: qualifiedLeadsInput || 0,
+    wlLeads: wlLeadsInput || 0,
   });
 
-  const { ctr, cpc, cpm, cpl, frequency, leadToQlRate, qlToWlRate, cpql, cpwl } = metrics;
+  const { ctr, cpc, cpm, cpl, frequency, leadToQlRate, qlToWlRate, cpwl } = metrics;
+  const cpql = crmTrusted && qualifiedLeadsInput !== undefined ? metrics.cpql : null;
   
   const evidence: GeneratedRecommendation['evidence'] = {
     spend: obj.spend,
@@ -100,14 +114,16 @@ export function generateRecommendationForObject(
     cpc: cpc,
     cpm: cpm
   };
+  if (obj.ctrVsBenchmark !== undefined) evidence.ctrVsBenchmark = obj.ctrVsBenchmark;
+  if (obj.crmStatus !== undefined) evidence.crmStatus = obj.crmStatus;
 
-  if (obj.qualifiedLeads !== undefined) {
-    evidence.qualifiedLeads = obj.qualifiedLeads;
+  if (qualifiedLeadsInput !== undefined) {
+    evidence.qualifiedLeads = qualifiedLeadsInput;
     evidence.leadToQlRate = leadToQlRate;
     evidence.cpql = cpql;
   }
-  if (obj.wlLeads !== undefined) {
-    evidence.wlLeads = obj.wlLeads;
+  if (wlLeadsInput !== undefined) {
+    evidence.wlLeads = wlLeadsInput;
     evidence.qlToWlRate = qlToWlRate;
     evidence.cpwl = cpwl;
   }
@@ -154,10 +170,18 @@ export function generateRecommendationForObject(
   }
 
   // 3. REFRESH CREATIVE Rule (High frequency, drop in CTR, increase in cost)
-  const isCreativeFatigued = 
-    frequency >= benchmark.frequencyThreshold && 
-    obj.ctrTrend3Days !== undefined && 
-    obj.ctrTrend3Days < -20; // CTR decreased by more than 20% in the last 3 days
+  // Fatigue: frequency over the threshold AND CTR clearly weak — either a >20% drop
+  // over 3 days or >20% below the 14-day account/objective benchmark.
+  const ctrDropPct =
+    obj.ctrTrend3Days !== undefined && obj.ctrTrend3Days < -20
+      ? obj.ctrTrend3Days
+      : obj.ctrVsBenchmark !== undefined && obj.ctrVsBenchmark !== null && obj.ctrVsBenchmark < -20
+        ? obj.ctrVsBenchmark
+        : null;
+  const isCreativeFatigued =
+    frequency !== null &&
+    frequency >= benchmark.frequencyThreshold &&
+    ctrDropPct !== null;
 
   if (isCreativeFatigued) {
     return {
@@ -167,7 +191,7 @@ export function generateRecommendationForObject(
       recommendationType: 'REFRESH_CREATIVE',
       severity: 'medium',
       title: 'Đổi mới nội dung sáng tạo (Refresh Creative)',
-      reason: `Tần suất hiển thị đã đạt ${frequency.toFixed(2)} (vượt ngưỡng mệt mỏi ${benchmark.frequencyThreshold}) đồng thời CTR giảm ${Math.abs(obj.ctrTrend3Days || 0).toFixed(0)}% trong 3 ngày qua. Định dạng hoặc nội dung này đã bị bão hòa. Hãy thay thế nội dung, hình ảnh hoặc tiêu đề mới.`,
+      reason: `Tần suất hiển thị (trên Reach cộng dồn) đã đạt ${(frequency ?? 0).toFixed(2)} (vượt ngưỡng mệt mỏi ${benchmark.frequencyThreshold}) đồng thời CTR ${obj.ctrTrend3Days !== undefined && obj.ctrTrend3Days < -20 ? `giảm ${Math.abs(ctrDropPct ?? 0).toFixed(0)}% trong 3 ngày qua` : `thấp hơn ${Math.abs(ctrDropPct ?? 0).toFixed(0)}% so với benchmark 14 ngày của tài khoản`}. Định dạng hoặc nội dung này đã bị bão hòa. Hãy thay thế nội dung, hình ảnh hoặc tiêu đề mới.`,
       evidence,
     };
   }
@@ -176,7 +200,7 @@ export function generateRecommendationForObject(
   const leadToQlBenchmark = benchmark.leadToQlTarget || 30;
   const hasLowLeadQuality = 
     obj.leads >= benchmark.minLeads && 
-    obj.qualifiedLeads !== undefined && 
+    qualifiedLeadsInput !== undefined &&
     leadToQlRate < leadToQlBenchmark &&
     (cpl !== null && cpl <= benchmark.averageCpl);
 
@@ -196,9 +220,9 @@ export function generateRecommendationForObject(
   // 5. CHECK SALES Rule (Qualified Leads are fine, but low Qualified -> WL)
   const qlToWlBenchmark = benchmark.qlToWlTarget || 20;
   const hasLowSalesConversion =
-    obj.qualifiedLeads !== undefined &&
-    obj.qualifiedLeads >= 3 &&
-    obj.wlLeads !== undefined &&
+    qualifiedLeadsInput !== undefined &&
+    qualifiedLeadsInput >= 3 &&
+    wlLeadsInput !== undefined &&
     qlToWlRate < qlToWlBenchmark;
 
   if (hasLowSalesConversion) {
@@ -209,7 +233,7 @@ export function generateRecommendationForObject(
       recommendationType: 'CHECK_SALES',
       severity: 'medium',
       title: 'Kiểm tra quy trình Sales / Tư vấn (Check Sales)',
-      reason: `Dữ liệu quảng cáo mang lại lượng Lead chất lượng tốt (${obj.qualifiedLeads} QL) nhưng tỷ lệ chuyển đổi sang đăng ký WL chỉ đạt ${qlToWlRate.toFixed(1)}% (benchmark ${qlToWlBenchmark}%). Đề xuất kiểm tra tốc độ liên hệ của bộ phận tư vấn, kịch bản xử lý từ chối (tuition objections) hoặc sự phù hợp của ưu đãi/offer hiện tại.`,
+      reason: `Dữ liệu quảng cáo mang lại lượng Lead chất lượng tốt (${qualifiedLeadsInput} QL) nhưng tỷ lệ chuyển đổi sang đăng ký WL chỉ đạt ${qlToWlRate.toFixed(1)}% (benchmark ${qlToWlBenchmark}%). Đề xuất kiểm tra tốc độ liên hệ của bộ phận tư vấn, kịch bản xử lý từ chối (tuition objections) hoặc sự phù hợp của ưu đãi/offer hiện tại.`,
       evidence,
     };
   }
@@ -219,6 +243,7 @@ export function generateRecommendationForObject(
     obj.leads >= benchmark.minLeads &&
     cpl !== null && cpl <= benchmark.goodCpl &&
     ctr >= benchmark.ctrBenchmark &&
+    frequency !== null &&
     frequency < benchmark.frequencyThreshold &&
     (cpql === null || cpql === undefined || (benchmark.goodCpql && cpql <= benchmark.goodCpql));
 
@@ -230,7 +255,7 @@ export function generateRecommendationForObject(
       recommendationType: 'SCALE',
       severity: 'medium',
       title: 'Nhân rộng & Tăng ngân sách (SCALE)',
-      reason: `Quảng cáo đang hoạt động cực tốt. CPL chỉ ${formatVND(cpl)} (ngưỡng tốt là ${formatVND(benchmark.goodCpl)}), CTR đạt ${ctr.toFixed(2)}% (benchmark ${benchmark.ctrBenchmark}%) và tần suất hiển thị an toàn (${frequency.toFixed(2)}). Đề xuất tăng ngân sách hàng ngày lên 10-20% hoặc sao chép content angle này sang nhóm đối tượng mới.`,
+      reason: `Quảng cáo đang hoạt động cực tốt. CPL chỉ ${formatVND(cpl)} (ngưỡng tốt là ${formatVND(benchmark.goodCpl)}), CTR đạt ${ctr.toFixed(2)}% (benchmark ${benchmark.ctrBenchmark}%) và tần suất hiển thị an toàn (${(frequency ?? 0).toFixed(2)}). Đề xuất tăng ngân sách hàng ngày lên 10-20% hoặc sao chép content angle này sang nhóm đối tượng mới.`,
       evidence,
     };
   }

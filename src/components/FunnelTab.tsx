@@ -3,6 +3,8 @@
 import React from 'react';
 import { Layers, ShieldAlert, AlertTriangle, CheckCircle, Info } from 'lucide-react';
 import { formatPercent, formatNumber } from '@/lib/metrics';
+import { crmStatusLabel, type CrmStatus } from '@/lib/crmStatus';
+import { NAValue } from '@/components/ui/MetricState';
 
 interface FunnelTabProps {
   filters: {
@@ -18,8 +20,10 @@ interface FunnelTabProps {
 
 interface FunnelStage {
   name: string;
-  value: number;
-  rate: number;
+  /** null for CRM stages when CRM is not CONNECTED (rendered as N/A). */
+  value: number | null;
+  rate: number | null;
+  crm?: boolean;
 }
 
 interface FunnelDiagnostic {
@@ -33,6 +37,8 @@ interface FunnelDiagnostic {
 interface FunnelData {
   funnelStages: FunnelStage[];
   diagnostics: FunnelDiagnostic[];
+  crmStatus: CrmStatus;
+  qlToEnrolledRate: number | null;
 }
 
 export default function FunnelTab({ filters, triggerRefresh }: FunnelTabProps) {
@@ -90,7 +96,9 @@ export default function FunnelTab({ filters, triggerRefresh }: FunnelTabProps) {
     );
   }
 
-  const { funnelStages, diagnostics } = data;
+  const { funnelStages, diagnostics, crmStatus } = data;
+  const crmLabel = crmStatusLabel(crmStatus);
+  const crmTone = crmStatus === 'IMPORT_ERROR' ? 'warning' : 'muted';
 
   return (
     <div className="space-y-8">
@@ -108,7 +116,7 @@ export default function FunnelTab({ filters, triggerRefresh }: FunnelTabProps) {
           {funnelStages.map((stage: FunnelStage, idx: number) => {
             // Calculate width scaling based on the first stage (Impressions) which is 100%
             const maxVal = funnelStages[0].value || 1;
-            const widthPct = Math.max(12, (stage.value / maxVal) * 100);
+            const widthPct = stage.value === null ? 0 : Math.max(12, (stage.value / maxVal) * 100);
 
             // Colored theme per stage
             const getStageBg = (index: number) => {
@@ -121,9 +129,13 @@ export default function FunnelTab({ filters, triggerRefresh }: FunnelTabProps) {
               <div key={idx} className="space-y-1">
                 <div className="flex justify-between items-center text-xs">
                   <span className="font-bold text-slate-300">{stage.name}</span>
-                  <div className="space-x-3">
-                    <span className="text-slate-400 font-medium">{formatNumber(stage.value)}</span>
-                    {idx > 0 && (
+                  <div className="space-x-3 flex items-center">
+                    {stage.value === null ? (
+                      <NAValue subtext={crmLabel} tone={crmTone} className="items-end" />
+                    ) : (
+                      <span className="text-slate-400 font-medium">{formatNumber(stage.value)}</span>
+                    )}
+                    {idx > 0 && stage.rate !== null && (
                       <span className="text-3xs text-emerald-400 font-black px-1.5 py-0.5 rounded-md bg-emerald-500/10">
                         {idx === 1 ? `CTR: ${formatPercent(stage.rate)}` : idx === 2 ? `LPV Rate: ${formatPercent(stage.rate)}` : idx === 3 ? `Click→Lead: ${formatPercent(stage.rate)}` : `CVR: ${formatPercent(stage.rate)}`}
                       </span>
@@ -131,10 +143,14 @@ export default function FunnelTab({ filters, triggerRefresh }: FunnelTabProps) {
                   </div>
                 </div>
                 <div className="h-5 w-full bg-slate-950/40 border border-slate-850 rounded-lg overflow-hidden flex items-center">
-                  <div 
-                    className={`h-full ${getStageBg(idx)} rounded-r-md transition-all duration-1000 shadow-md`}
-                    style={{ width: `${widthPct}%` }}
-                  />
+                  {stage.value === null ? (
+                    <span className="px-2 text-3xs text-slate-600 italic">Không hiển thị khi chưa có dữ liệu CRM hợp lệ</span>
+                  ) : (
+                    <div
+                      className={`h-full ${getStageBg(idx)} rounded-r-md transition-all duration-1000 shadow-md`}
+                      style={{ width: `${widthPct}%` }}
+                    />
+                  )}
                 </div>
               </div>
             );
@@ -149,6 +165,11 @@ export default function FunnelTab({ filters, triggerRefresh }: FunnelTabProps) {
             <Info className="w-5 h-5 text-indigo-400 mr-2" /> Chẩn đoán & Giải quyết vấn đề (Troubleshooting Diagnostics)
           </h3>
           <p className="text-xs text-slate-500">Phân tích tỷ lệ rơi rụng để phát hiện nút thắt cổ chai của phễu</p>
+          {crmStatus === 'NO_DATA' && (
+            <p className="text-3xs text-slate-500 mt-1">
+              {crmLabel}: chẩn đoán chất lượng Lead (Lead → QL, QL → WL) tạm tắt; chỉ chẩn đoán các giai đoạn Meta.
+            </p>
+          )}
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">

@@ -271,7 +271,47 @@ function extractCrmId(rawJson: string | null): string | null {
   }
 }
 
+/**
+ * Imports a CRM CSV export. In apply mode every run is recorded as a
+ * CRM_CSV_IMPORT SyncLog entry: INFO/WARN on success, ERROR (status FAILED) on
+ * failure, so dashboards can tell "CRM never configured" (NO_DATA) from
+ * "latest import failed" (IMPORT_ERROR).
+ */
 export async function importCrmCsvToDb(
+  prisma: PrismaClient,
+  csvText: string,
+  options: { mode: 'dry-run' | 'apply'; markCoverageConfirmed?: boolean }
+): Promise<CrmImportSummary> {
+  try {
+    return await importCrmCsvToDbInner(prisma, csvText, options);
+  } catch (error: unknown) {
+    if (options.mode === 'apply') {
+      await recordCrmImportFailure(prisma, error);
+    }
+    throw error;
+  }
+}
+
+/** Records a failed CRM import. Only the error class and a truncated message are kept (no row data / PII). */
+export async function recordCrmImportFailure(prisma: PrismaClient, error: unknown): Promise<void> {
+  const errorName = error instanceof Error ? error.name : 'Error';
+  const errorMessage = (error instanceof Error ? error.message : String(error)).slice(0, 300);
+  try {
+    await prisma.syncLog.create({
+      data: {
+        severity: 'ERROR',
+        module: 'SYSTEM',
+        eventType: 'CRM_CSV_IMPORT',
+        message: `CRM CSV import failed: ${errorName}`,
+        sanitizedMeta: { status: 'FAILED', errorName, errorMessage },
+      },
+    });
+  } catch {
+    // Logging must never mask the original import error.
+  }
+}
+
+async function importCrmCsvToDbInner(
   prisma: PrismaClient,
   csvText: string,
   options: { mode: 'dry-run' | 'apply'; markCoverageConfirmed?: boolean }
@@ -554,6 +594,7 @@ export async function importCrmCsvToDb(
         message: `CRM CSV import applied: created=${created}, updated=${updated}, unchanged=${unchanged}, review=${review}`,
         recordCount: rows.length,
         sanitizedMeta: {
+          status: 'SUCCEEDED',
           created,
           updated,
           unchanged,

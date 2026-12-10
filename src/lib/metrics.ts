@@ -33,7 +33,9 @@ export function calculateMetrics(data: InsightMetrics) {
   const cpc = safeDivide(spend, clicks) || 0;
   const cpm = (safeDivide(spend, impressions) || 0) * 1000;
   const cpl = safeDivide(spend, leads, null); // Return null instead of 0 for CPL to indicate no leads
-  const frequency = safeDivide(impressions, reach) || 1.0;
+  // Frequency over CUMULATIVE reach (sum of daily/per-object reach), null when reach is 0.
+  // It reflects the average per-day repetition, not Ads Manager's deduplicated period frequency.
+  const frequency = reach > 0 ? impressions / reach : null;
 
   // CRM Funnel Metrics
   const leadToQlRate = (safeDivide(qualifiedLeads, leads) || 0) * 100; // in %
