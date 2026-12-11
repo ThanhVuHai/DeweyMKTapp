@@ -1,9 +1,10 @@
 /**
  * CRM data state — DEW-303. Pure (client-safe); the DB lookup lives in crmStatusServer.ts.
  *
- *  NO_DATA      : no CrmLead rows and no CRM import history -> CRM never configured.
- *  IMPORT_ERROR : CRM history exists, but the latest import failed, or Meta leads
- *                 exist in the selected period with no CRM leads for it (sync broken/missing).
+ *  NO_DATA      : CRM not imported (yet) for this scope: no CrmLead rows / import history
+ *                 at all, or Meta leads in the selected period with no CRM leads for it
+ *                 (e.g. CRM imported for another month or account only).
+ *  IMPORT_ERROR : an actual import failure — the latest CRM_CSV_IMPORT log failed.
  *  CONNECTED    : CRM metrics are trustworthy for the period.
  *
  * Whenever the status is not CONNECTED every CRM-derived metric is null (rendered
@@ -15,7 +16,7 @@ export type CrmStatus = 'NO_DATA' | 'IMPORT_ERROR' | 'CONNECTED';
 export type CrmStatusReason =
   | 'NO_CRM_HISTORY'
   | 'LATEST_IMPORT_FAILED'
-  | 'META_LEADS_WITHOUT_CRM_LEADS'
+  | 'NO_CRM_LEADS_IN_PERIOD'
   | 'OK';
 
 export const CRM_NO_DATA_LABEL = 'Chưa có dữ liệu CRM';
@@ -41,8 +42,10 @@ export function classifyCrmStatus(input: CrmStatusInput): CrmStatusResult {
   const hasHistory = input.latestImport !== null || input.totalCrmLeads > 0;
   if (!hasHistory) return { status: 'NO_DATA', reason: 'NO_CRM_HISTORY' };
   if (input.latestImport?.failed) return { status: 'IMPORT_ERROR', reason: 'LATEST_IMPORT_FAILED' };
+  // Missing CRM rows for the period/filters is "not imported yet", not an import error:
+  // the error state is reserved for a failed import so the two labels stay distinct.
   if (input.metaLeadsInPeriod > 0 && input.crmLeadsInPeriod === 0) {
-    return { status: 'IMPORT_ERROR', reason: 'META_LEADS_WITHOUT_CRM_LEADS' };
+    return { status: 'NO_DATA', reason: 'NO_CRM_LEADS_IN_PERIOD' };
   }
   return { status: 'CONNECTED', reason: 'OK' };
 }

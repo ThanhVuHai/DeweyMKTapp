@@ -191,10 +191,15 @@ test('crmStatus: IMPORT_ERROR when the latest import failed', () => {
   assert.equal(crmStatusLabel('IMPORT_ERROR'), 'Lỗi nhập dữ liệu CRM');
 });
 
-test('crmStatus: IMPORT_ERROR when Meta leads exist in the period but no CRM leads', () => {
+test('crmStatus: NO_DATA (not an error) when Meta leads exist in the period but CRM was not imported for it', () => {
   assert.deepEqual(
     classifyCrmStatus({ totalCrmLeads: 120, latestImport: { failed: false }, metaLeadsInPeriod: 15, crmLeadsInPeriod: 0 }),
-    { status: 'IMPORT_ERROR', reason: 'META_LEADS_WITHOUT_CRM_LEADS' }
+    { status: 'NO_DATA', reason: 'NO_CRM_LEADS_IN_PERIOD' }
+  );
+  // Seed/demo CRM rows elsewhere but no import log at all: still "not imported".
+  assert.equal(
+    classifyCrmStatus({ totalCrmLeads: 39, latestImport: null, metaLeadsInPeriod: 60, crmLeadsInPeriod: 0 }).status,
+    'NO_DATA'
   );
 });
 

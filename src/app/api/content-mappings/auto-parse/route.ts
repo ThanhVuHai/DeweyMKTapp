@@ -10,9 +10,10 @@ import { reclassifyContentMappings } from '@/lib/classification/contentMappingSy
  *
  * V1 re-classification sweep (docs/classification-rules.md):
  *  - campus from Campaign.campaignName (deweyho/deweytht/deweycg/deweyop/deweyhp),
- *  - contentId from Ad.adName (CONTENT_CODE_CONTENT_NAME_NICHE),
+ *  - contentId + format from a [CT]<n>[VMDBG]<n> token in Ad.adName (legacy CONTENT_CODE_... fallback),
  *  - no grade classification,
- *  - creates missing mappings and refreshes automatic ones; isManual mappings are never touched.
+ *  - creates missing mappings and refreshes campus on automatic ones (never on isManual ones),
+ *  - contentId / format are only filled when empty — also on isManual mappings — never overwritten.
  */
 export async function POST(request: Request) {
   const unauthorized = await requireAuth(request);
@@ -64,7 +65,7 @@ export async function POST(request: Request) {
       success: true,
       message:
         `Phân loại V1: tạo mới ${result.created}, cập nhật ${result.updated}, giữ nguyên ${result.unchanged}, ` +
-        `bỏ qua ${result.skippedManual} mapping nhập tay. Campaign: ${campusStatus.MAPPED} xác định, ` +
+        `bổ sung mã/định dạng cho ${result.filledManual} mapping nhập tay, bỏ qua ${result.skippedManual} mapping nhập tay. Campaign: ${campusStatus.MAPPED} xác định, ` +
         `${campusStatus.CONFLICT} xung đột, ${campusStatus.UNMAPPED} chưa xác định.`,
       count: result.created + result.updated,
       ...result,

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   classifyCampusFromCampaignName,
   decideAutoMapping,
+  extractContentId,
   parseAdNameV1,
   V1_CAMPUSES,
 } from '../src/lib/classification/v1';
@@ -106,21 +107,55 @@ test('V1 ad name: rejects names that do not follow the convention', () => {
 // DEW-202: isManual protection and re-classification decisions
 // ---------------------------------------------------------------------------
 
-test('V1 decision: isManual=true mappings are never touched', () => {
-  const d = decideAutoMapping(
-    { isManual: true, campus: 'CG', contentId: 'C001' },
-    'X_DEWEYOP_Y',
-    'C999_New_Niche'
+test('Content ID token: prefixed, mid-string, legacy T/M, decimals', () => {
+  assert.deepEqual(extractContentId('T130M130_Trải nghiệm_Niche'), { contentId: 'T130M130', formatCode: 'M', format: 'VIDEO' });
+  assert.deepEqual(extractContentId('C81.1V81_Video_Niche'), { contentId: 'C81.1V81', formatCode: 'V', format: 'VIDEO' });
+  assert.deepEqual(extractContentId('C75G75_Ảnh ghép_Niche'), { contentId: 'C75G75', formatCode: 'G', format: 'COLLAGE' });
+  assert.deepEqual(extractContentId('Check in Dewey_T253M253_Cơ sở vật chất'), { contentId: 'T253M253', formatCode: 'M', format: 'VIDEO' });
+  assert.equal(extractContentId('c41.2d41.2_Học bổng_Lớp 6')?.contentId, 'C41.2D41.2');
+  assert.equal(extractContentId('c41.2d41.2_Học bổng_Lớp 6')?.format, 'IMAGE');
+  assert.equal(extractContentId('Album-C9B9 trường')?.format, 'ALBUM');
+});
+
+test('Content ID token: requires token boundaries and a media code', () => {
+  assert.equal(extractContentId('XC75G75_A_B'), null, 'glued to a word on the left');
+  assert.equal(extractContentId('C75G75X_A_B'), null, 'glued to a word on the right');
+  assert.equal(extractContentId('C012_IB_Niche'), null, 'no media code');
+  assert.equal(extractContentId('C12P12_A_B'), null, 'P is not a media code');
+  assert.equal(extractContentId(null), null);
+});
+
+test('V1 decision: isManual mapping keeps campus/contentId/format; only empty fields are filled', () => {
+  assert.deepEqual(
+    decideAutoMapping({ isManual: true, campus: 'CG', contentId: 'C001', format: 'IMAGE' }, 'X_DEWEYOP_Y', 'C999V999_New_Niche'),
+    { action: 'skip_manual' }
   );
-  assert.deepEqual(d, { action: 'skip_manual' });
+  // manual campus/grade set, contentId + format still empty -> fill both, campus untouched
+  assert.deepEqual(
+    decideAutoMapping({ isManual: true, campus: 'CG', contentId: null, format: '' }, 'X_DEWEYOP_Y', 'Check in Dewey_T253M253_CSVC'),
+    { action: 'update', patch: { contentId: 'T253M253', format: 'VIDEO' }, manual: true }
+  );
+  // manual with a contentId but no format -> only format filled, contentId never overwritten
+  assert.deepEqual(
+    decideAutoMapping({ isManual: true, campus: 'CG', contentId: 'C001', format: null }, 'X_DEWEYCG_Y', 'C75G75_A_B'),
+    { action: 'update', patch: { format: 'COLLAGE' }, manual: true }
+  );
+});
+
+test('V1 decision: automatic mapping never overwrites an existing contentId or format', () => {
+  assert.deepEqual(
+    decideAutoMapping({ isManual: false, campus: 'CG', contentId: 'C001', format: 'IMAGE' }, 'X_DEWEYCG_Y', 'C999V999_New_Niche'),
+    { action: 'unchanged' }
+  );
 });
 
 test('V1 decision: renamed UNMAPPED campaign updates campus on the next sweep', () => {
-  const existing = { isManual: false, campus: null, contentId: 'C012' };
+  const existing = { isManual: false, campus: null, contentId: 'C012', format: null };
   assert.deepEqual(decideAutoMapping(existing, 'NAMNV_LEADADS_TS', 'C012_IB_Niche'), { action: 'unchanged' });
   assert.deepEqual(decideAutoMapping(existing, 'NAMNV_DEWEYOP_LEADADS_TS', 'C012_IB_Niche'), {
     action: 'update',
-    fields: { campus: 'OP', contentId: 'C012' },
+    patch: { campus: 'OP' },
+    manual: false,
   });
 });
 
@@ -130,29 +165,35 @@ test('V1 decision: CONFLICT clears an automatic campus; legacy content code is k
     'A_DEWEYCG_DEWEYHP_B',
     'CG_G6_MOFU_IB_VIDEO_NA_C012'
   );
-  assert.deepEqual(d, { action: 'update', fields: { campus: null, contentId: 'C012' } });
+  assert.deepEqual(d, { action: 'update', patch: { campus: null }, manual: false });
 });
 
 test('V1 decision: create only when something was classified', () => {
   assert.deepEqual(decideAutoMapping(null, 'A_DEWEYHO_B', 'C1_Name_Niche'), {
     action: 'create',
-    fields: { campus: 'HO', contentId: 'C1' },
+    fields: { campus: 'HO', contentId: 'C1', format: null },
+  });
+  assert.deepEqual(decideAutoMapping(null, 'NO_CAMPUS', 'Check in Dewey_T253M253_CSVC'), {
+    action: 'create',
+    fields: { campus: null, contentId: 'T253M253', format: 'VIDEO' },
   });
   assert.deepEqual(decideAutoMapping(null, 'NO_CODE', 'free text'), { action: 'skip_empty' });
 });
 
+type FakeMapping = { id: string; isManual: boolean; campus: string | null; contentId: string | null; format?: string | null };
 type FakeAd = {
   id: string;
   adName: string;
   campaign: { campaignName: string } | null;
-  contentMapping: { id: string; isManual: boolean; campus: string | null; contentId: string | null } | null;
+  contentMapping: FakeMapping | null;
 };
+type UpdateArgs = { where: { id: { in: string[] }; isManual?: boolean; OR?: Array<Record<string, unknown>> }; data: Record<string, unknown> };
 
 function fakeDb(ads: FakeAd[]) {
   const calls = {
     findMany: [] as unknown[],
     createMany: [] as Array<{ data: Array<Record<string, unknown>> }>,
-    updateMany: [] as Array<{ where: { id: { in: string[] }; isManual: boolean }; data: Record<string, unknown> }>,
+    updateMany: [] as UpdateArgs[],
     transactions: 0,
   };
   const db = {
@@ -167,7 +208,7 @@ function fakeDb(ads: FakeAd[]) {
         calls.createMany.push(args);
         return Promise.resolve({ count: args.data.length });
       },
-      updateMany: (args: { where: { id: { in: string[] }; isManual: boolean }; data: Record<string, unknown> }) => {
+      updateMany: (args: UpdateArgs) => {
         calls.updateMany.push(args);
         return Promise.resolve({ count: args.where.id.in.length });
       },
@@ -182,18 +223,19 @@ function fakeDb(ads: FakeAd[]) {
 
 test('V1 sweep: batched writes, manual rows protected, one read + one transaction', async () => {
   const ads: FakeAd[] = [
-    // manual override on a campaign that would now classify differently -> untouched
-    { id: 'a1', adName: 'C1_A_N', campaign: { campaignName: 'X_DEWEYOP_Y' }, contentMapping: { id: 'm1', isManual: true, campus: 'CG', contentId: 'C1' } },
-    // automatic, campaign renamed from UNMAPPED to deweyop -> update
+    // manual override, all fields set -> untouched
+    { id: 'a1', adName: 'C1V1_A_N', campaign: { campaignName: 'X_DEWEYOP_Y' }, contentMapping: { id: 'm1', isManual: true, campus: 'CG', contentId: 'C1', format: 'VIDEO' } },
+    // automatic, campaign renamed from UNMAPPED to deweyop -> campus update
     { id: 'a2', adName: 'C2_A_N', campaign: { campaignName: 'X_DEWEYOP_Y' }, contentMapping: { id: 'm2', isManual: false, campus: null, contentId: 'C2' } },
-    // automatic, same target values as a2's group key? (different contentId -> separate group)
     { id: 'a3', adName: 'C3_A_N', campaign: { campaignName: 'X_DEWEYOP_Y' }, contentMapping: { id: 'm3', isManual: false, campus: null, contentId: 'C3' } },
-    // no mapping yet -> create
-    { id: 'a4', adName: 'C4_A_N', campaign: { campaignName: 'X_DEWEYHO_Y' }, contentMapping: null },
+    // no mapping yet -> create with format
+    { id: 'a4', adName: 'C4D4_A_N', campaign: { campaignName: 'X_DEWEYHO_Y' }, contentMapping: null },
     // conflict, no mapping, invalid ad name -> nothing to create
     { id: 'a5', adName: 'legacy name', campaign: { campaignName: 'X_DEWEYCG_DEWEYHP' }, contentMapping: null },
     // unchanged
     { id: 'a6', adName: 'C6_A_N', campaign: { campaignName: 'X_DEWEYTHT_Y' }, contentMapping: { id: 'm6', isManual: false, campus: 'THT', contentId: 'C6' } },
+    // manual campus, empty contentId/format -> fill only those two
+    { id: 'a7', adName: 'Check in Dewey_T253M253_CSVC', campaign: { campaignName: 'X_DEWEYOP_Y' }, contentMapping: { id: 'm7', isManual: true, campus: 'CG', contentId: null, format: null } },
   ];
   const { db, calls } = fakeDb(ads);
   const result = await reclassifyContentMappings(db, { adAccountIds: ['acc-1'] });
@@ -201,20 +243,32 @@ test('V1 sweep: batched writes, manual rows protected, one read + one transactio
   assert.equal(calls.findMany.length, 1, 'single read query');
   assert.equal(calls.transactions, 1, 'single write transaction');
   assert.equal(calls.createMany.length, 1);
-  assert.deepEqual(calls.createMany[0].data.map(d => [d.adId, d.campus, d.contentId, d.isManual]), [['a4', 'HO', 'C4', false]]);
+  assert.deepEqual(
+    calls.createMany[0].data.map(d => [d.adId, d.campus, d.contentId, d.format, d.isManual]),
+    [['a4', 'HO', 'C4D4', 'IMAGE', false]]
+  );
 
-  const updatedIds = calls.updateMany.flatMap(u => u.where.id.in).sort();
-  assert.deepEqual(updatedIds, ['m2', 'm3']);
-  assert.ok(!updatedIds.includes('m1'), 'manual mapping is never written');
-  assert.ok(calls.updateMany.every(u => u.where.isManual === false), 'updateMany guards on isManual=false');
+  const campusWrites = calls.updateMany.filter(u => 'campus' in u.data);
+  assert.deepEqual(campusWrites.flatMap(u => u.where.id.in).sort(), ['m2', 'm3']);
+  assert.ok(campusWrites.every(u => u.where.isManual === false), 'campus writes guard on isManual=false');
+  assert.ok(!calls.updateMany.flatMap(u => u.where.id.in).includes('m1'), 'complete manual mapping is never written');
+
+  const fills = calls.updateMany.filter(u => !('campus' in u.data));
+  assert.deepEqual(fills.map(u => [u.where.id.in, u.data]), [
+    [['m7'], { contentId: 'T253M253' }],
+    [['m7'], { format: 'VIDEO' }],
+  ]);
+  assert.deepEqual(fills[0].where.OR, [{ contentId: null }, { contentId: '' }], 'fill guarded on empty column');
+  assert.deepEqual(fills[1].where.OR, [{ format: null }, { format: '' }]);
   assert.ok(calls.updateMany.every(u => !('grade' in u.data)), 'grade is not auto-classified');
 
   assert.equal(result.skippedManual, 1);
   assert.equal(result.created, 1);
-  assert.equal(result.updated, 2);
+  assert.equal(result.updated, 3);
+  assert.equal(result.filledManual, 1);
   assert.equal(result.unchanged, 1);
   assert.equal(result.skippedEmpty, 1);
-  assert.deepEqual(result.campusStatus, { MAPPED: 5, CONFLICT: 1, UNMAPPED: 0 });
+  assert.deepEqual(result.campusStatus, { MAPPED: 6, CONFLICT: 1, UNMAPPED: 0 });
 });
 
 test('V1 sweep: updates with identical target values share one updateMany', async () => {
@@ -228,7 +282,7 @@ test('V1 sweep: updates with identical target values share one updateMany', asyn
   await reclassifyContentMappings(db);
   assert.equal(calls.updateMany.length, 1);
   assert.deepEqual(calls.updateMany[0].where.id.in, ['m1', 'm2', 'm3']);
-  assert.deepEqual(calls.updateMany[0].data, { campus: 'CG', contentId: null });
+  assert.deepEqual(calls.updateMany[0].data, { campus: 'CG' });
 });
 
 test('V1 sweep: nothing to write -> no transaction', async () => {

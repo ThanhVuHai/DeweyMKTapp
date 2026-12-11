@@ -2,7 +2,6 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 import {
   classifyCampusFromCampaignName,
   decideAutoMapping,
-  type AutoMappingFields,
   type CampusClassificationStatus,
 } from './v1';
 
@@ -11,9 +10,11 @@ import {
  *
  * One read query loads the Ads in scope with their campaign name and current
  * mapping; writes are grouped into a single createMany plus one updateMany per
- * distinct (campus, contentId) value, all inside one transaction. No N+1.
- * Mappings with isManual === true are never written (also enforced in the
- * updateMany WHERE clause, so a concurrent manual edit wins).
+ * (field, value), all inside one transaction. No N+1.
+ *  - campus is written only on isManual === false rows (guarded in WHERE).
+ *  - contentId / format are only filled where the column is still NULL or ''
+ *    (guarded in WHERE, also on isManual rows), so an existing value — or a
+ *    concurrent manual edit — is never overwritten.
  */
 
 type ClassificationDb = Pick<PrismaClient, 'ad' | 'contentMapping' | '$transaction'>;
@@ -29,13 +30,15 @@ export interface ReclassifyResult {
   scanned: number;
   created: number;
   updated: number;
+  /** isManual mappings whose empty contentId/format was filled (included in `updated`). */
+  filledManual: number;
   unchanged: number;
   skippedManual: number;
   skippedEmpty: number;
   campusStatus: Record<CampusClassificationStatus, number>;
 }
 
-export const AUTO_MAPPING_NOTE = 'Tự động phân loại theo quy tắc V1 (campus từ tên Campaign, mã content từ tên Ad).';
+export const AUTO_MAPPING_NOTE = 'Tự động phân loại theo quy tắc V1 (campus từ tên Campaign, mã content + định dạng từ tên Ad).';
 
 export async function reclassifyContentMappings(
   db: ClassificationDb,
@@ -51,7 +54,7 @@ export async function reclassifyContentMappings(
       id: true,
       adName: true,
       campaign: { select: { campaignName: true } },
-      contentMapping: { select: { id: true, isManual: true, campus: true, contentId: true } },
+      contentMapping: { select: { id: true, isManual: true, campus: true, contentId: true, format: true } },
     },
   });
 
@@ -59,6 +62,7 @@ export async function reclassifyContentMappings(
     scanned: ads.length,
     created: 0,
     updated: 0,
+    filledManual: 0,
     unchanged: 0,
     skippedManual: 0,
     skippedEmpty: 0,
@@ -66,7 +70,15 @@ export async function reclassifyContentMappings(
   };
 
   const creates: Prisma.ContentMappingCreateManyInput[] = [];
-  const updateGroups = new Map<string, { fields: AutoMappingFields; ids: string[] }>();
+  // One group per (field, value); a row may appear in several groups.
+  type PatchField = 'campus' | 'contentId' | 'format';
+  const updateGroups = new Map<string, { field: PatchField; value: string | null; ids: string[] }>();
+  const addToGroup = (field: PatchField, value: string | null, id: string) => {
+    const key = `${field}\u0000${value ?? ''}`;
+    const group = updateGroups.get(key) ?? { field, value, ids: [] };
+    group.ids.push(id);
+    updateGroups.set(key, group);
+  };
 
   for (const ad of ads) {
     const campaignName = ad.campaign?.campaignName ?? null;
@@ -88,16 +100,20 @@ export async function reclassifyContentMappings(
           adId: ad.id,
           campus: decision.fields.campus,
           contentId: decision.fields.contentId,
+          format: decision.fields.format,
           isManual: false,
           contentStatus: 'testing',
           note: AUTO_MAPPING_NOTE,
         });
         break;
       case 'update': {
-        const key = `${decision.fields.campus ?? ''}\u0000${decision.fields.contentId ?? ''}`;
-        const group = updateGroups.get(key) ?? { fields: decision.fields, ids: [] };
-        group.ids.push(ad.contentMapping!.id);
-        updateGroups.set(key, group);
+        const id = ad.contentMapping!.id;
+        const { patch } = decision;
+        if ('campus' in patch) addToGroup('campus', patch.campus ?? null, id);
+        if (patch.contentId) addToGroup('contentId', patch.contentId, id);
+        if (patch.format) addToGroup('format', patch.format, id);
+        result.updated++;
+        if (decision.manual) result.filledManual++;
         break;
       }
     }
@@ -110,18 +126,15 @@ export async function reclassifyContentMappings(
     // skipDuplicates: an Ad mapped concurrently (e.g. manual edit) keeps its row.
     ops.push(db.contentMapping.createMany({ data: creates, skipDuplicates: true }));
   }
-  for (const { fields, ids } of updateGroups.values()) {
-    ops.push(
-      db.contentMapping.updateMany({
-        where: { id: { in: ids }, isManual: false },
-        data: { campus: fields.campus, contentId: fields.contentId },
-      })
-    );
+  for (const { field, value, ids } of updateGroups.values()) {
+    const where: Prisma.ContentMappingWhereInput =
+      field === 'campus'
+        ? { id: { in: ids }, isManual: false }
+        : { id: { in: ids }, OR: [{ [field]: null }, { [field]: '' }] };
+    ops.push(db.contentMapping.updateMany({ where, data: { [field]: value } }));
   }
 
   const payloads = await db.$transaction(ops);
-  let i = 0;
-  if (creates.length > 0) result.created = payloads[i++].count;
-  for (; i < payloads.length; i++) result.updated += payloads[i].count;
+  if (creates.length > 0) result.created = payloads[0].count;
   return result;
 }

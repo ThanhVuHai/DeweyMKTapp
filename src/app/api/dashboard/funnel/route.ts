@@ -157,9 +157,7 @@ export async function GET(request: Request) {
         metric: CRM_IMPORT_ERROR_LABEL,
         benchmark: 'N/A',
         message:
-          crm.reason === 'LATEST_IMPORT_FAILED'
-            ? 'Lần nhập dữ liệu CRM gần nhất bị lỗi. Các chỉ số QL / WL / Enrolled tạm hiển thị N/A; cảnh báo chất lượng Lead bị tắt cho tới khi nhập lại thành công.'
-            : 'Có Meta Leads trong kỳ nhưng chưa có Lead CRM tương ứng (đồng bộ CRM bị gián đoạn hoặc thiếu). Hãy kiểm tra và nhập lại dữ liệu CRM; cảnh báo chất lượng Lead tạm tắt.',
+          'Lần nhập dữ liệu CRM gần nhất bị lỗi. Các chỉ số QL / WL / Enrolled tạm hiển thị N/A; cảnh báo chất lượng Lead bị tắt cho tới khi nhập lại thành công.',
       });
     }
 

@@ -46,6 +46,24 @@ CONTENT_CODE_CONTENT_NAME_NICHE
 - **CONTENT_NAME**: Second segment, descriptive creative title (e.g., `Video Mastery`, `Adventure KR`).
 - **NICHE**: Third segment, target theme or offer angle (e.g., `Chương trình Mastery`, `Tuyển sinh`).
 
+### 4.1 Content ID + Format token (auto-parse)
+The sweep looks for a content token anywhere in the Ad name, on token boundaries (start/end, space, `_`, `-`):
+```
+/(?:^|[\s_-])([CT]\d+(?:\.\d+)?)([VMDBG])(\d+(?:\.\d+)?)(?=$|[\s_-])/i
+```
+- `contentId = (match[1] + match[2] + match[3]).toUpperCase()` — e.g. `T130M130_...`, `C81.1V81_...`, `C75G75_...`, `Check in Dewey_T253M253_Cơ sở vật chất`.
+- `T` is a legacy prefix equivalent to `C`; `M` is a legacy media code equivalent to `V`.
+- Media code → `ContentMapping.format`:
+
+| Code | Format | Meaning |
+|---|---|---|
+| `V`, `M` (legacy) | `VIDEO` | Video |
+| `D` | `IMAGE` | Ảnh đơn (single image) |
+| `B` | `ALBUM` | Album |
+| `G` | `COLLAGE` | Ảnh ghép (collage) |
+
+- No token → legacy fallback: the first segment of `CONTENT_CODE_CONTENT_NAME_NICHE` (e.g. `C012`), format left empty.
+
 ## 5. Grade-Level Status in V1
 - The Dewey Schools is currently running **general enrollment campaigns**.
 - **Grade-level classification is NOT required for V1**.
@@ -55,4 +73,5 @@ CONTENT_CODE_CONTENT_NAME_NICHE
 - Users can manually assign or override Campus, Content Code, Angle, or Funnel Stage in the UI.
 - When an override is saved, `isManual = true` is set on the mapping record.
 - Automated classification sweeps must **never overwrite** any record where `isManual === true`.
+- Exception (fill-only): `contentId` and `format` are **filled** by the sweep when the column is `NULL` or empty, even on `isManual === true` records (e.g. only Campus/Grade were set by hand). An existing `contentId` or `format` value is never overwritten — on manual or automatic records — and Campus is never written on a manual record.
 

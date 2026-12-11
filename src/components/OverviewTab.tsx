@@ -154,6 +154,7 @@ export default function OverviewTab({ filters, triggerRefresh }: OverviewTabProp
 
   const { summary, dailyTrends, topCampaignsByLeads, worstCampaignsByCpl, topAdsByCtr } = data;
 
+  // Same rule as Executive / Funnel: NO_DATA -> "Chưa có dữ liệu CRM", IMPORT_ERROR -> "Lỗi nhập dữ liệu CRM".
   const crmLabel = crmStatusLabel(summary.crmStatus);
   const crmTone = summary.crmStatus === 'IMPORT_ERROR' ? 'warning' : 'muted';
   const showReachFootnote = shouldShowReachFootnote({

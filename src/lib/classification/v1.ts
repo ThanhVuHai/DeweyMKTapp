@@ -8,7 +8,8 @@
  *  - HO is a standalone campus: it is never split or allocated to other campuses.
  *  - >= 2 distinct codes  -> CONFLICT (campus left empty, needs manual review).
  *  - 0 codes              -> UNMAPPED.
- *  - Ad names follow CONTENT_CODE_CONTENT_NAME_NICHE. Grade is NOT classified
+ *  - Content ID + format come from a [CT]<n>[VMDBG]<n> token in the Ad name
+ *    (legacy fallback: CONTENT_CODE_CONTENT_NAME_NICHE). Grade is NOT classified
  *    at the Ad level in V1.
  */
 
@@ -116,15 +117,80 @@ export function parseAdNameV1(adName: string | null | undefined): AdNameParseRes
   return { valid: true, contentCode: code.toUpperCase(), contentName, niche };
 }
 
+/**
+ * Content ID + media format, matched anywhere in a name on token boundaries
+ * (start/end, space, underscore or dash):
+ *   T130M130_...                        -> T130M130 (VIDEO)
+ *   C81.1V81_...                        -> C81.1V81 (VIDEO)
+ *   C75G75_...                          -> C75G75   (COLLAGE)
+ *   Check in Dewey_T253M253_Cơ sở vật chất -> T253M253 (VIDEO)
+ * `T` is a legacy prefix equivalent to `C`; `M` is a legacy media code equivalent to `V`.
+ */
+export const CONTENT_ID_REGEX = /(?:^|[\s_-])([CT]\d+(?:\.\d+)?)([VMDBG])(\d+(?:\.\d+)?)(?=$|[\s_-])/i;
+
+/**
+ * Media code -> ContentMapping.format. Values match the Content Mapping modal options
+ * (VIDEO / IMAGE = "Ảnh đơn" / ALBUM / COLLAGE = "Ảnh ghép").
+ */
+export const CONTENT_FORMAT_BY_CODE = {
+  V: 'VIDEO',
+  M: 'VIDEO', // legacy media code
+  D: 'IMAGE',
+  B: 'ALBUM',
+  G: 'COLLAGE',
+} as const;
+
+export type ContentFormat = (typeof CONTENT_FORMAT_BY_CODE)[keyof typeof CONTENT_FORMAT_BY_CODE];
+
+export interface ContentIdMatch {
+  contentId: string;
+  formatCode: keyof typeof CONTENT_FORMAT_BY_CODE;
+  format: ContentFormat;
+}
+
+export function extractContentId(name: string | null | undefined): ContentIdMatch | null {
+  if (!name) return null;
+  const match = CONTENT_ID_REGEX.exec(name);
+  if (!match) return null;
+  const formatCode = match[2].toUpperCase() as keyof typeof CONTENT_FORMAT_BY_CODE;
+  return {
+    contentId: (match[1] + match[2] + match[3]).toUpperCase(),
+    formatCode,
+    format: CONTENT_FORMAT_BY_CODE[formatCode],
+  };
+}
+
+/**
+ * contentId/format detected from an Ad name: the token rule above first, then the
+ * legacy CONTENT_CODE_CONTENT_NAME_NICHE parse (e.g. `C012_...`, no format).
+ */
+export function detectContentFromAdName(adName: string | null | undefined): {
+  contentId: string | null;
+  format: ContentFormat | null;
+} {
+  const token = extractContentId(adName);
+  if (token) return { contentId: token.contentId, format: token.format };
+  return { contentId: parseAdNameV1(adName).contentCode, format: null };
+}
+
 export interface AutoMappingFields {
   campus: CampusCode | null;
   contentId: string | null;
+  format: ContentFormat | null;
+}
+
+/** Only the fields an automatic sweep is allowed to write on an existing mapping. */
+export interface MappingPatch {
+  campus?: CampusCode | null;
+  contentId?: string;
+  format?: ContentFormat;
 }
 
 export interface ExistingMappingState {
   isManual: boolean;
   campus: string | null;
   contentId: string | null;
+  format?: string | null;
 }
 
 export type MappingDecision =
@@ -132,15 +198,17 @@ export type MappingDecision =
   | { action: 'unchanged' }
   | { action: 'skip_empty' }
   | { action: 'create'; fields: AutoMappingFields }
-  | { action: 'update'; fields: AutoMappingFields };
+  | { action: 'update'; patch: MappingPatch; manual: boolean };
+
+const isBlank = (value: string | null | undefined) => value === null || value === undefined || value === '';
 
 /**
  * Decide what the automatic sweep may do for one Ad.
- *  - isManual === true mappings are never touched.
- *  - Campus is owned by the campaign classification: renaming a campaign
- *    (e.g. UNMAPPED -> deweyop) updates it; CONFLICT/UNMAPPED clears it.
- *  - contentId is only replaced when the Ad name parses under V1, so an Ad
- *    with a legacy name keeps the content code it already has.
+ *  - Campus is owned by the campaign classification on automatic mappings:
+ *    renaming a campaign (e.g. UNMAPPED -> deweyop) updates it; CONFLICT/UNMAPPED
+ *    clears it. Campus is never written on an isManual mapping.
+ *  - contentId and format are only FILLED when currently null/empty, also on
+ *    isManual mappings; an existing value is never overwritten.
  *  - No mapping is created for an Ad that yields neither a campus nor a code.
  */
 export function decideAutoMapping(
@@ -148,22 +216,21 @@ export function decideAutoMapping(
   campaignName: string | null | undefined,
   adName: string | null | undefined
 ): MappingDecision {
-  if (existing?.isManual) return { action: 'skip_manual' };
-
   const campus = classifyCampusFromCampaignName(campaignName).campus;
-  const parsed = parseAdNameV1(adName);
+  const { contentId, format } = detectContentFromAdName(adName);
 
   if (!existing) {
-    if (!campus && !parsed.contentCode) return { action: 'skip_empty' };
-    return { action: 'create', fields: { campus, contentId: parsed.contentCode } };
+    if (!campus && !contentId) return { action: 'skip_empty' };
+    return { action: 'create', fields: { campus, contentId, format } };
   }
 
-  const fields: AutoMappingFields = {
-    campus,
-    contentId: parsed.valid ? parsed.contentCode : existing.contentId,
-  };
-  if (fields.campus === existing.campus && fields.contentId === existing.contentId) {
-    return { action: 'unchanged' };
+  const patch: MappingPatch = {};
+  if (!existing.isManual && campus !== existing.campus) patch.campus = campus;
+  if (contentId && isBlank(existing.contentId)) patch.contentId = contentId;
+  if (format && isBlank(existing.format)) patch.format = format;
+
+  if (Object.keys(patch).length === 0) {
+    return existing.isManual ? { action: 'skip_manual' } : { action: 'unchanged' };
   }
-  return { action: 'update', fields };
+  return { action: 'update', patch, manual: existing.isManual };
 }

@@ -44,8 +44,8 @@ Meta Leads always come from `InsightsDaily.leads` (overview and executive use th
 
 | `crmStatus` | Condition | QL, CPQL, Lead→QL %, QL→Enrolled % | Alerts |
 |---|---|---|---|
-| `NO_DATA` | `CrmLead` table empty **and** no `CRM_CSV_IMPORT` log | `null` → `N/A` + "Chưa có dữ liệu CRM" | Lead-quality / QL alerts disabled (Funnel, Recommendations) |
-| `IMPORT_ERROR` | CRM history exists, and the latest `CRM_CSV_IMPORT` failed (`severity = ERROR` / `status = FAILED`) **or** Meta leads exist in the period with no CRM leads for it | `null` → `N/A` + "Lỗi nhập dữ liệu CRM" | Import warning shown instead of ad-quality alerts |
+| `NO_DATA` | CRM not imported for the scope: `CrmLead` table empty **and** no `CRM_CSV_IMPORT` log, **or** Meta leads exist in the period/filters with no CRM leads for it (`NO_CRM_LEADS_IN_PERIOD`) | `null` → `N/A` + "Chưa có dữ liệu CRM" | Lead-quality / QL alerts disabled (Funnel, Recommendations) |
+| `IMPORT_ERROR` | Only an actual import failure: the latest `CRM_CSV_IMPORT` failed (`severity = ERROR` / `status = FAILED`) | `null` → `N/A` + "Lỗi nhập dữ liệu CRM" | Import warning shown instead of ad-quality alerts |
 | `CONNECTED` | Otherwise | Actual values | Normal funnel diagnostics |
 
 - **Rule**: Never replace unavailable CRM metrics with `0` or `0%`.

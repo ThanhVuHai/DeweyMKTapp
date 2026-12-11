@@ -459,7 +459,9 @@ export default function MappingTab({ currentRole, triggerRefresh, onRefresh }: M
                     className="w-full px-3 py-2 bg-slate-950/40 border border-slate-850 rounded-xl text-slate-200 focus:outline-none focus:border-indigo-500"
                   >
                     <option value="VIDEO">VIDEO</option>
-                    <option value="IMAGE">IMAGE</option>
+                    <option value="IMAGE">IMAGE (Ảnh đơn)</option>
+                    <option value="ALBUM">ALBUM (Album)</option>
+                    <option value="COLLAGE">COLLAGE (Ảnh ghép)</option>
                     <option value="CAROUSEL">CAROUSEL</option>
                     <option value="TEXT-ONLY">TEXT</option>
                   </select>
