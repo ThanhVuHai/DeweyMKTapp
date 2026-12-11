@@ -1,13 +1,24 @@
 import { NextResponse } from 'next/server';
+import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import {
+  adAccountWhere,
+  filterCrmLeadsByAccount,
+  readAccountFilterParam,
+  resolveAdAccountScope,
+} from '@/lib/accountScope';
 import { calculateMetrics } from '@/lib/metrics';
 import type { ContentMapping, InsightsDaily } from '@prisma/client';
 
 export async function GET(request: Request) {
+  const unauthorized = await requireAuth(request);
+  if (unauthorized) return unauthorized;
+
   try {
     const { searchParams } = new URL(request.url);
     const dateFromParam = searchParams.get('dateFrom');
     const dateToParam = searchParams.get('dateTo');
+    const accountScope = await resolveAdAccountScope(prisma, readAccountFilterParam(searchParams));
 
     // Default dates: last 30 days
     const now = new Date();
@@ -23,6 +34,7 @@ export async function GET(request: Request) {
     const insights = await prisma.insightsDaily.findMany({
       where: {
         level: 'ad',
+        ...adAccountWhere(accountScope),
         date: { gte: start, lte: end }
       }
     });
@@ -41,9 +53,12 @@ export async function GET(request: Request) {
     });
 
     // Fetch CRM leads to compute Lead -> QL
-    const crmLeads = await prisma.crmLead.findMany({
-      where: { leadDate: { gte: start, lte: end } }
-    });
+    const crmLeads = filterCrmLeadsByAccount(
+      await prisma.crmLead.findMany({
+        where: { leadDate: { gte: start, lte: end } }
+      }),
+      accountScope
+    );
 
     // Helper functions for grouping
     const groupInsights = (getKey: (mapping: ContentMapping | undefined, i: Partial<InsightsDaily>) => string | null) => {
@@ -121,6 +136,8 @@ export async function GET(request: Request) {
           name: g.key,
           spend: g.spend,
           impressions: g.impressions,
+          // Cumulative reach (sum of daily per-ad reach); frequency is computed over it.
+          reach: g.reach,
           leads: g.leads,
           cpl: metrics.cpl,
           ctr: metrics.ctr,

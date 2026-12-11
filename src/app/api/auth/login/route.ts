@@ -1,53 +1,59 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { cookies } from 'next/headers';
+import { SINGLE_USER_PASSWORD, createSingleUserSession, getOrCreateSingleUser } from '@/lib/auth';
 
 export async function POST(request: Request) {
   try {
-    const { email, password } = await request.json();
+    const body = await request.json().catch(() => ({}));
+    const { password, email } = body;
 
-    if (!email || !password) {
+    if (!password) {
       return NextResponse.json(
-        { error: 'Email and password are required' },
+        { error: 'Vui lòng nhập mật khẩu truy cập' },
         { status: 400 }
       );
     }
 
-    // Lookup user in the database
-    const user = await prisma.user.findUnique({
-      where: { email },
-    });
+    let isValid = password === SINGLE_USER_PASSWORD;
 
-    if (!user || user.passwordHash !== password) {
+    // Check database single-user record if present
+    if (!isValid && email) {
+      try {
+        const dbUser = await prisma.user.findUnique({
+          where: { email },
+        });
+        if (dbUser && dbUser.passwordHash === password) {
+          isValid = true;
+        }
+      } catch {
+        // Fallback check error
+      }
+    }
+
+    if (!isValid) {
       return NextResponse.json(
-        { error: 'Invalid email or password' },
+        { error: 'Mật khẩu không chính xác. Vui lòng thử lại.' },
         { status: 401 }
       );
     }
 
-    // Write a simple session cookie
-    const sessionData = {
-      id: user.id,
-      name: user.name,
-      email: user.email,
-      role: user.role,
-    };
+    // Resolves or creates a valid persisted user in the database
+    const ownerUser = await getOrCreateSingleUser();
 
-    const cookieStore = await cookies();
-    cookieStore.set('session', JSON.stringify(sessionData), {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'strict',
-      maxAge: 60 * 60 * 24 * 7, // 7 days
-      path: '/',
+    const sessionData = await createSingleUserSession({
+      id: ownerUser.id,
+      name: ownerUser.name,
+      email: ownerUser.email,
     });
 
-    return NextResponse.json({ success: true, user: sessionData });
+    return NextResponse.json({
+      success: true,
+      user: sessionData,
+    });
   } catch (error: unknown) {
-    console.error('Login error:', error);
     const message = error instanceof Error ? error.message : 'Unknown error';
     return NextResponse.json(
-      { error: 'Internal server error: ' + message },
+      { error: 'Lỗi đăng nhập: ' + message },
       { status: 500 }
     );
   }

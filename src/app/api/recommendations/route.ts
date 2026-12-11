@@ -1,10 +1,16 @@
 import { NextResponse } from 'next/server';
+import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { generateRecommendationForObject, DEFAULT_BENCHMARK } from '@/lib/recommendations';
 import { cookies } from 'next/headers';
+import { computeCtrVsBenchmark } from '@/lib/ctrBenchmark';
+import { loadChannelContext, loadCrmStatus, loadCtrBenchmarks } from '@/lib/dashboardData';
 
 // GET: List all recommendations
-export async function GET() {
+export async function GET(request: Request) {
+  const unauthorized = await requireAuth(request);
+  if (unauthorized) return unauthorized;
+
   try {
     const recommendations = await prisma.recommendation.findMany({
       orderBy: { date: 'desc' },
@@ -17,7 +23,10 @@ export async function GET() {
 }
 
 // POST: Trigger Recommendation Engine to generate alerts
-export async function POST() {
+export async function POST(request: Request) {
+  const unauthorized = await requireAuth(request);
+  if (unauthorized) return unauthorized;
+
   try {
     // 1. Fetch daily insights aggregated by Ad level in the last 30 days
     const defaultStart = new Date();
@@ -42,6 +51,8 @@ export async function POST() {
           id: i.adId,
           name: i.adName,
           type: 'ad',
+          adAccountId: i.adAccountId,
+          campaignId: i.campaignId,
           spend: 0,
           impressions: 0,
           reach: 0,
@@ -70,6 +81,17 @@ export async function POST() {
       }
     });
 
+    // DEW-303: without connected CRM, lead-quality / sales alerts are not generated.
+    // DEW-301: fatigue uses CTR vs the 14-day account/objective benchmark.
+    const [crm, ctrBenchmarks, channelCtx] = await Promise.all([
+      loadCrmStatus(prisma, {
+        metaLeadsInPeriod: insights.reduce((sum, i) => sum + i.leads, 0),
+        crmLeadsInPeriod: crmLeads.length,
+      }),
+      loadCtrBenchmarks(prisma, { end: new Date() }),
+      loadChannelContext(prisma, insights),
+    ]);
+
     let generatedCount = 0;
     const generatedRecommendations = [];
 
@@ -80,7 +102,15 @@ export async function POST() {
 
     // 2. Run rule engine for each ad
     for (const adStats of adMap.values()) {
-      const rec = generateRecommendationForObject(adStats, DEFAULT_BENCHMARK);
+      const benchmark = ctrBenchmarks.get(adStats.adAccountId, channelCtx.campaignObjective.get(adStats.campaignId));
+      const rec = generateRecommendationForObject(
+        {
+          ...adStats,
+          crmStatus: crm.status,
+          ctrVsBenchmark: computeCtrVsBenchmark(adStats, benchmark.benchmarkCtr),
+        },
+        DEFAULT_BENCHMARK
+      );
 
       // Store recommendation if it is not HOLD (or store SCALE, CUT, REFRESH, QUALITY, SALES alerts)
       if (rec.recommendationType !== 'HOLD') {
@@ -120,7 +150,7 @@ export async function POST() {
         action: 'GENERATE_RECOMMENDATIONS',
         entityType: 'RECOMMENDATION',
         entityId: 'ALL',
-        afterJson: JSON.stringify({ count: generatedCount }),
+        afterJson: JSON.stringify({ count: generatedCount, crmStatus: crm.status }),
       },
     });
 

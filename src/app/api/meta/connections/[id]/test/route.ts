@@ -1,12 +1,22 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { MetaApiService, MetaApiError } from '@/lib/meta';
+import { verifyAuth } from '@/lib/auth';
+import { MetaApiService, MetaApiError, isMockToken } from '@/lib/meta';
+import { recordUserAction } from '@/lib/audit';
 
 export async function POST(
   request: Request,
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
+    const auth = await verifyAuth(request);
+    if (!auth.authenticated) {
+      return NextResponse.json(
+        { error: 'Chưa đăng nhập. Vui lòng đăng nhập lại.' },
+        { status: 401 }
+      );
+    }
+
     const { id } = await params;
 
     const connection = await prisma.metaConnection.findUnique({
@@ -37,13 +47,30 @@ export async function POST(
           },
         });
 
-        const isMock =
-          connection.encryptedAccessToken.includes('Fake') ||
-          connection.encryptedAccessToken.includes('mock-token');
+        // Record user action for token validation
+        await recordUserAction({
+          userId: auth.user?.id !== 'admin' ? auth.user?.id : null,
+          actorEmail: auth.user?.email || 'admin',
+          action: 'TOKEN_VALIDATION_REQUESTED',
+          entityType: 'MetaConnection',
+          entityId: connection.id,
+          after: {
+            valid: true,
+            hasAdsRead: tokenInfo.hasAdsRead,
+            hasBusinessManagement: tokenInfo.hasBusinessManagement,
+            userName: tokenInfo.userName,
+          },
+        });
+
+        const decrypted = MetaApiService.getDecryptedToken(connection);
+        const isMock = isMockToken(decrypted);
 
         return NextResponse.json({
           success: true,
-          message: 'Kết nối và xác thực Token thành công!',
+          dataMode: isMock ? 'MOCK' : 'LIVE',
+          message: isMock
+            ? 'Xác thực Token Demo (Mock Mode) thành công. Để lấy dữ liệu thật, hãy dùng nút Đổi Token.'
+            : 'Xác thực Token Meta Graph API THẬT (Live Mode) thành công!',
           details: {
             userName: tokenInfo.userName || (isMock ? 'Dewey School Demo Manager' : 'Meta Ads User'),
             userId: tokenInfo.userId || 'N/A',
@@ -52,6 +79,8 @@ export async function POST(
             hasBusinessManagement: tokenInfo.hasBusinessManagement,
             linkedAccountsCount: connection.adAccounts.length,
             status: 'connected',
+            isMock,
+            dataMode: isMock ? 'MOCK' : 'LIVE',
           },
         });
       }

@@ -1,9 +1,13 @@
 import { NextResponse } from 'next/server';
+import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
 import { cookies } from 'next/headers';
 
 // GET: Retrieve all KPI targets
-export async function GET() {
+export async function GET(request: Request) {
+  const unauthorized = await requireAuth(request);
+  if (unauthorized) return unauthorized;
+
   try {
     const kpis = await prisma.kpiTarget.findMany({
       orderBy: [
@@ -23,20 +27,37 @@ export async function GET() {
 
 // POST: Add or upsert a KPI Target
 export async function POST(request: Request) {
+  const unauthorized = await requireAuth(request);
+  if (unauthorized) return unauthorized;
+
   try {
     const body = await request.json();
     const {
       month,
       year,
       campus,
-      grade,
-      source,
+      scope,
+      grade: rawGrade,
+      source: rawSource,
       targetLeads = 0,
       targetQualifiedLeads = 0,
       targetWl = 0,
       targetEnrollments = 0,
       monthlyBudget = 0,
     } = body;
+
+    const isCampusScope = scope === 'campus' || (!rawGrade && scope !== 'grade');
+    const grade = isCampusScope ? 'ALL' : String(rawGrade || '').trim();
+    // The official campus target is always the ALL/ALL row.
+    const source = isCampusScope ? 'ALL' : String(rawSource || 'ALL').trim() || 'ALL';
+
+    // A grade allocation must never overwrite the official campus target row.
+    if (!isCampusScope && grade.toUpperCase() === 'ALL') {
+      return NextResponse.json(
+        { error: 'Grade-level KPI requires a specific grade (not ALL)' },
+        { status: 400 }
+      );
+    }
 
     if (!month || !year || !campus || !grade || !source) {
       return NextResponse.json(

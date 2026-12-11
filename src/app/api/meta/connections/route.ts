@@ -1,12 +1,22 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { encrypt, maskToken } from '@/lib/crypto';
-import { normalizeAdAccountId, MetaApiService } from '@/lib/meta';
-import { cookies } from 'next/headers';
+import { normalizeAdAccountId, MetaApiService, isMockToken } from '@/lib/meta';
+import { verifyAuth, getOrCreateSingleUser } from '@/lib/auth';
+import { recordUserAction } from '@/lib/audit';
+import { Prisma } from '@prisma/client';
 
 // GET: List all connections
-export async function GET() {
+export async function GET(request: Request) {
   try {
+    const auth = await verifyAuth(request);
+    if (!auth.authenticated) {
+      return NextResponse.json(
+        { error: 'Chưa đăng nhập. Vui lòng đăng nhập lại.' },
+        { status: 401 }
+      );
+    }
+
     const connections = await prisma.metaConnection.findMany({
       orderBy: { createdAt: 'desc' },
       include: {
@@ -14,23 +24,44 @@ export async function GET() {
       },
     });
 
-    // Mask access token for frontend display
-    const sanitizedConnections = connections.map(conn => ({
-      ...conn,
-      encryptedAccessToken: maskToken(conn.encryptedAccessToken),
-      encryptedAppSecret: conn.encryptedAppSecret ? '********' : null,
-    }));
+    // Mask access token for frontend display and compute dataMode
+    const sanitizedConnections = connections.map(conn => {
+      let isMock = false;
+      try {
+        const decrypted = MetaApiService.getDecryptedToken(conn);
+        isMock = isMockToken(decrypted);
+      } catch {
+        isMock = false;
+      }
+
+      return {
+        ...conn,
+        encryptedAccessToken: maskToken(conn.encryptedAccessToken),
+        encryptedAppSecret: conn.encryptedAppSecret ? '********' : null,
+        isMock,
+        dataMode: isMock ? ('MOCK' as const) : ('LIVE' as const),
+      };
+    });
 
     return NextResponse.json({ connections: sanitizedConnections });
   } catch (error: unknown) {
     console.error('List connections failed:', error);
-    return NextResponse.json({ error: (error as Error).message }, { status: 500 });
+    const message = error instanceof Error ? error.message : 'Unknown error';
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 }
 
 // POST: Add a new Meta Connection
 export async function POST(request: Request) {
   try {
+    const auth = await verifyAuth(request);
+    if (!auth.authenticated) {
+      return NextResponse.json(
+        { error: 'Chưa đăng nhập. Vui lòng đăng nhập lại.' },
+        { status: 401 }
+      );
+    }
+
     const body = await request.json();
     const {
       connectionName,
@@ -50,23 +81,10 @@ export async function POST(request: Request) {
       );
     }
 
-    // Get current user ID
-    let userId: string | null = null;
-    try {
-      const cookieStore = await cookies();
-      const sessionCookie = cookieStore.get('session');
-      if (sessionCookie && sessionCookie.value) {
-        const parsed = JSON.parse(sessionCookie.value) as { id?: string };
-        userId = parsed.id || null;
-      }
-    } catch {
-      // Session cookie optional
-    }
-
-    if (!userId) {
-      const fallbackUser = await prisma.user.findFirst();
-      userId = fallbackUser ? fallbackUser.id : 'default-user-id';
-    }
+    // Deterministically resolve or create single-user owner in database
+    // Guarantees MetaConnection.userId points to a valid persisted User record
+    const ownerUser = await getOrCreateSingleUser();
+    const userId = ownerUser.id;
 
     // Encrypt security credentials
     const encryptedAccessToken = encrypt(accessToken);
@@ -79,18 +97,18 @@ export async function POST(request: Request) {
         graphApiVersion,
         encryptedAccessToken,
         encryptedAppSecret,
-        appId,
+        appId: appId || null,
         syncStartDate: new Date(syncStartDate),
         syncFrequency,
         status: 'disconnected', // Initially disconnected until verified
       },
     });
 
-    // If user specified an Ad Account ID during creation, verify and link it
-    if (adAccountId && typeof adAccountId === 'string' && adAccountId.trim()) {
-      const normalized = normalizeAdAccountId(adAccountId);
+    // If an initial Ad Account ID was provided, automatically link it
+    if (adAccountId) {
+      const normalizedId = normalizeAdAccountId(adAccountId);
       try {
-        const accountInfo = await MetaApiService.getAdAccount(normalized, {
+        const accountInfo = await MetaApiService.getAdAccount(normalizedId, {
           encryptedAccessToken,
           graphApiVersion,
         });
@@ -98,33 +116,53 @@ export async function POST(request: Request) {
         await prisma.adAccount.create({
           data: {
             metaConnectionId: connection.id,
-            accountId: accountInfo.accountId,
-            accountName: accountInfo.accountName,
-            currency: accountInfo.currency,
-            timezoneName: accountInfo.timezoneName,
+            accountId: normalizedId,
+            accountName: accountInfo.accountName || `Ad Account ${normalizedId}`,
+            currency: accountInfo.currency || 'VND',
+            timezoneName: accountInfo.timezoneName || 'Asia/Ho_Chi_Minh',
             status: accountInfo.status || 'ACTIVE',
           },
         });
-      } catch (accErr) {
-        console.warn('Initial ad account link skipped on create:', (accErr as Error).message);
-        // We still created connection successfully; user can verify or add account later
+      } catch (err) {
+        console.warn('Initial Ad Account link warning:', (err as Error).message);
       }
     }
 
     // Write audit log
-    await prisma.auditLog.create({
-      data: {
-        userId,
-        action: 'CREATE_CONNECTION',
-        entityType: 'META_CONNECTION',
-        entityId: connection.id,
-        afterJson: JSON.stringify({ connectionName, graphApiVersion, syncFrequency, adAccountId }),
-      },
+    await recordUserAction({
+      userId,
+      actorEmail: auth.user?.email || ownerUser.email,
+      action: 'CREATE_CONNECTION',
+      entityType: 'MetaConnection',
+      entityId: connection.id,
+      after: { connectionName, graphApiVersion, syncFrequency, adAccountId: adAccountId || null },
     });
 
-    return NextResponse.json({ success: true, connectionId: connection.id });
+    return NextResponse.json({
+      success: true,
+      connection: {
+        ...connection,
+        encryptedAccessToken: maskToken(connection.encryptedAccessToken),
+        encryptedAppSecret: connection.encryptedAppSecret ? '********' : null,
+      },
+    });
   } catch (error: unknown) {
     console.error('Create connection failed:', error);
-    return NextResponse.json({ error: (error as Error).message }, { status: 500 });
+    if (error instanceof Prisma.PrismaClientKnownRequestError) {
+      if (error.code === 'P2003') {
+        return NextResponse.json(
+          { error: 'Không thể tạo kết nối: Lỗi ràng buộc tài khoản sở hữu (Foreign key violation). Vui lòng thử lại.' },
+          { status: 400 }
+        );
+      }
+      if (error.code === 'P2002') {
+        return NextResponse.json(
+          { error: 'Không thể tạo kết nối: Bản ghi đã tồn tại hoặc bị trùng lặp.' },
+          { status: 400 }
+        );
+      }
+    }
+    const message = error instanceof Error ? error.message : 'Unknown error';
+    return NextResponse.json({ error: `Lỗi khi tạo kết nối Meta: ${message}` }, { status: 500 });
   }
 }

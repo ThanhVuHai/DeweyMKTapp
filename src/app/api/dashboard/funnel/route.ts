@@ -1,8 +1,20 @@
 import { NextResponse } from 'next/server';
+import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import { crmStatusLabel, crmValue, CRM_IMPORT_ERROR_LABEL } from '@/lib/crmStatus';
+import { loadCrmStatus } from '@/lib/dashboardData';
+import {
+  adAccountWhere,
+  filterCrmLeadsByAccount,
+  readAccountFilterParam,
+  resolveAdAccountScope,
+} from '@/lib/accountScope';
 import { safeDivide } from '@/lib/metrics';
 
 export async function GET(request: Request) {
+  const unauthorized = await requireAuth(request);
+  if (unauthorized) return unauthorized;
+
   try {
     const { searchParams } = new URL(request.url);
     const dateFromParam = searchParams.get('dateFrom');
@@ -10,6 +22,7 @@ export async function GET(request: Request) {
     const campusFilter = searchParams.get('campus') || undefined;
     const gradeFilter = searchParams.get('grade') || undefined;
     const sourceFilter = searchParams.get('source') || undefined;
+    const accountScope = await resolveAdAccountScope(prisma, readAccountFilterParam(searchParams));
 
     // Default dates: last 30 days
     const now = new Date();
@@ -25,6 +38,7 @@ export async function GET(request: Request) {
     const insights = await prisma.insightsDaily.findMany({
       where: {
         level: 'ad',
+        ...adAccountWhere(accountScope),
         date: { gte: start, lte: end }
       }
     });
@@ -41,11 +55,14 @@ export async function GET(request: Request) {
     });
 
     // 2. Fetch CRM Leads
-    const crmLeads = await prisma.crmLead.findMany({
-      where: {
-        leadDate: { gte: start, lte: end }
-      }
-    });
+    const crmLeads = filterCrmLeadsByAccount(
+      await prisma.crmLead.findMany({
+        where: {
+          leadDate: { gte: start, lte: end }
+        }
+      }),
+      accountScope
+    );
 
     // 3. Filter and aggregate
     let totalImpressions = 0;
@@ -71,6 +88,13 @@ export async function GET(request: Request) {
       return true;
     });
 
+    // DEW-303: CRM-derived stages are only shown when CRM is CONNECTED.
+    const crm = await loadCrmStatus(prisma, {
+      metaLeadsInPeriod: totalLeads,
+      crmLeadsInPeriod: matchedLeads.length,
+    });
+    const crmConnected = crm.status === 'CONNECTED';
+
     const totalQL = matchedLeads.filter(l => ['qualified_lead', 'wl', 'enrolled'].includes(l.leadStatus)).length;
     const totalWL = matchedLeads.filter(l => ['wl', 'enrolled'].includes(l.leadStatus)).length;
     const totalEnroll = matchedLeads.filter(l => l.leadStatus === 'enrolled').length;
@@ -79,9 +103,10 @@ export async function GET(request: Request) {
     const ctr = (safeDivide(totalClicks, totalImpressions) || 0) * 100;
     const lpvRate = (safeDivide(totalLPV, totalClicks) || 0) * 100;
     const clickToLeadRate = (safeDivide(totalLeads, totalClicks) || 0) * 100;
-    const leadToQlRate = (safeDivide(totalQL, totalLeads) || 0) * 100;
-    const qlToWlRate = (safeDivide(totalWL, totalQL) || 0) * 100;
-    const wlToEnrollRate = (safeDivide(totalEnroll, totalWL) || 0) * 100;
+    const leadToQlRate = crmValue(crm.status, (safeDivide(totalQL, totalLeads) || 0) * 100);
+    const qlToWlRate = crmValue(crm.status, (safeDivide(totalWL, totalQL) || 0) * 100);
+    const wlToEnrollRate = crmValue(crm.status, (safeDivide(totalEnroll, totalWL) || 0) * 100);
+    const qlToEnrolledRate = crmValue(crm.status, (safeDivide(totalEnroll, totalQL) || 0) * 100);
 
     // 5. Generate Troubleshooting Diagnostics
     const diagnostics = [];
@@ -124,25 +149,37 @@ export async function GET(request: Request) {
       });
     }
 
-    if (totalLeads > 0 && leadToQlRate < 30) {
+    if (crm.status === 'IMPORT_ERROR') {
+      // Import problem: warn about the data pipeline instead of judging ad quality.
+      diagnostics.push({
+        stage: 'Dữ liệu CRM',
+        status: 'warning',
+        metric: CRM_IMPORT_ERROR_LABEL,
+        benchmark: 'N/A',
+        message:
+          'Lần nhập dữ liệu CRM gần nhất bị lỗi. Các chỉ số QL / WL / Enrolled tạm hiển thị N/A; cảnh báo chất lượng Lead bị tắt cho tới khi nhập lại thành công.',
+      });
+    }
+
+    if (crmConnected && leadToQlRate !== null && totalLeads > 0 && leadToQlRate < 30) {
       diagnostics.push({
         stage: 'Lead → QL',
         status: 'error',
-        metric: `Tỷ lệ QL: ${leadToQlRate.toFixed(1)}%`,
+        metric: `Tỷ lệ QL: ${(leadToQlRate ?? 0).toFixed(1)}%`,
         benchmark: '30%',
         message: 'Lượng Lead tốt nhưng chất lượng kém. Quảng cáo đang truyền tải thông điệp lệch (Content Promise mismatch) hoặc Target đối tượng chưa đúng nhóm thu nhập/nhu cầu. Cần tinh chỉnh tệp và nội dung quảng cáo.',
       });
-    } else if (totalLeads > 0) {
+    } else if (crmConnected && leadToQlRate !== null && totalLeads > 0) {
       diagnostics.push({
         stage: 'Lead → QL',
         status: 'success',
-        metric: `Tỷ lệ QL: ${leadToQlRate.toFixed(1)}%`,
+        metric: `Tỷ lệ QL: ${(leadToQlRate ?? 0).toFixed(1)}%`,
         benchmark: '30%',
         message: 'Chất lượng Lead rất tốt. Tệp khách hàng thu về có nhu cầu thực tế cao.',
       });
     }
 
-    if (totalQL > 0 && qlToWlRate < 20) {
+    if (crmConnected && qlToWlRate !== null && totalQL > 0 && qlToWlRate < 20) {
       diagnostics.push({
         stage: 'QL → WL',
         status: 'warning',
@@ -157,14 +194,19 @@ export async function GET(request: Request) {
       { name: 'Clicks', value: totalClicks, rate: ctr },
       { name: 'Landing Page Views', value: totalLPV, rate: lpvRate },
       { name: 'Leads', value: totalLeads, rate: clickToLeadRate },
-      { name: 'Qualified Leads', value: totalQL, rate: leadToQlRate },
-      { name: 'Waiting List', value: totalWL, rate: qlToWlRate },
-      { name: 'Enrollment', value: totalEnroll, rate: wlToEnrollRate },
+      // CRM stages: value/rate null (N/A) unless CRM is CONNECTED.
+      { name: 'Qualified Leads', value: crmValue(crm.status, totalQL), rate: leadToQlRate, crm: true },
+      { name: 'Waiting List', value: crmValue(crm.status, totalWL), rate: qlToWlRate, crm: true },
+      { name: 'Enrollment', value: crmValue(crm.status, totalEnroll), rate: wlToEnrollRate, crm: true },
     ];
 
     return NextResponse.json({
       funnelStages,
       diagnostics,
+      crmStatus: crm.status,
+      crmStatusReason: crm.reason,
+      crmStatusLabel: crmStatusLabel(crm.status),
+      qlToEnrolledRate,
     });
   } catch (error: unknown) {
     console.error('Funnel API error:', error);

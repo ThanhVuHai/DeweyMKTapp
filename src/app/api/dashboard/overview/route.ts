@@ -1,15 +1,28 @@
 import { NextResponse } from 'next/server';
+import { requireAuth } from '@/lib/auth';
 import { prisma } from '@/lib/db';
+import { CAMPUS_SCOPE_GRADE, attainmentPct, resolveDashboardKpiTarget } from '@/lib/kpiScope';
+import { crmValue } from '@/lib/crmStatus';
+import { filterDashboardInsights, loadChannelContext, loadCrmStatus } from '@/lib/dashboardData';
+import {
+  adAccountWhere,
+  filterCrmLeadsByAccount,
+  readAccountFilterParam,
+  resolveAdAccountScope,
+} from '@/lib/accountScope';
 import { calculateMetrics, calculatePacing, calculateForecast } from '@/lib/metrics';
 
 export async function GET(request: Request) {
+  const unauthorized = await requireAuth(request);
+  if (unauthorized) return unauthorized;
+
   try {
     const { searchParams } = new URL(request.url);
-    const accountId = searchParams.get('accountId') || undefined;
+    const accountFilter = readAccountFilterParam(searchParams);
     const dateFromParam = searchParams.get('dateFrom');
     const dateToParam = searchParams.get('dateTo');
     const campusFilter = searchParams.get('campus') || undefined;
-    const gradeFilter = searchParams.get('grade') || undefined;
+    // DEW-304: per-grade dashboard filtering is deferred; the overview is campus/system level only.
     const sourceFilter = searchParams.get('source') || undefined;
 
     // Default dates: last 30 days
@@ -22,11 +35,14 @@ export async function GET(request: Request) {
     start.setHours(0, 0, 0, 0);
     end.setHours(23, 59, 59, 999);
 
+    // Resolve the account filter (Meta act_... ID or internal UUID) to the internal AdAccount.id
+    const accountScope = await resolveAdAccountScope(prisma, accountFilter);
+
     // 1. Fetch daily insights at AD level to allow content mapping filters
     const insights = await prisma.insightsDaily.findMany({
       where: {
         level: 'ad',
-        adAccountId: accountId,
+        ...adAccountWhere(accountScope),
         date: {
           gte: start,
           lte: end,
@@ -49,28 +65,26 @@ export async function GET(request: Request) {
     });
 
     // Fetch CRM Leads in the date range
-    const crmLeads = await prisma.crmLead.findMany({
-      where: {
-        leadDate: {
-          gte: start,
-          lte: end,
+    const crmLeads = filterCrmLeadsByAccount(
+      await prisma.crmLead.findMany({
+        where: {
+          leadDate: {
+            gte: start,
+            lte: end,
+          },
         },
-        campaignId: accountId ? undefined : undefined, // simplify filters
-      }
-    });
+      }),
+      accountScope
+    );
 
-    // Filter insights based on Content Mapping
-    const filteredInsights = insights.filter(i => {
-      const mapping = adMappingMap.get(i.adId);
-      if (campusFilter && (!mapping || mapping.campus !== campusFilter)) return false;
-      if (gradeFilter && (!mapping || mapping.grade !== gradeFilter)) return false;
-      if (sourceFilter) {
-        // Source mapping: LeadAds objective or Conversion
-        const isLeadAds = i.campaignName?.includes('VIDEO') || i.campaignName?.includes('LEADS');
-        const sourceMatch = sourceFilter === 'LeadAds' ? isLeadAds : !isLeadAds;
-        if (!sourceMatch) return false;
-      }
-      return true;
+    // Filter insights by campus mapping and channel (AdSet destination_type, DEW-302).
+    // Shared with the executive route so Meta Leads totals always match.
+    const channelCtx = await loadChannelContext(prisma, insights);
+    const filteredInsights = filterDashboardInsights(insights, {
+      adMappingMap,
+      channelCtx,
+      campusFilter,
+      sourceFilter,
     });
 
     // If database is completely empty and no insights, return instructions/empty state
@@ -101,9 +115,14 @@ export async function GET(request: Request) {
     // Aggregate CRM Leads numbers matching filters
     const matchedLeads = crmLeads.filter(lead => {
       if (campusFilter && lead.campus !== campusFilter) return false;
-      if (gradeFilter && lead.grade !== gradeFilter) return false;
       if (sourceFilter && lead.source !== sourceFilter) return false;
       return true;
+    });
+
+    // DEW-303: CRM state decides whether CRM metrics are shown at all.
+    const crm = await loadCrmStatus(prisma, {
+      metaLeadsInPeriod: totalLeads,
+      crmLeadsInPeriod: matchedLeads.length,
     });
 
     const totalQL = matchedLeads.filter(l => ['qualified_lead', 'wl', 'enrolled'].includes(l.leadStatus)).length;
@@ -129,39 +148,36 @@ export async function GET(request: Request) {
     const daysInMonth = new Date(currentYear, currentMonth, 0).getDate();
     const daysPassed = end.getDate();
 
-    // Query KPI Targets matching filters
+    // Query KPI Targets (DEW-304): dashboards are locked to grade = 'ALL'. A campus
+    // view reads that campus; the system view reads a campus = 'ALL' summary row if
+    // present, otherwise sums the campus rows (never both). No fabricated defaults.
     const kpiTargets = await prisma.kpiTarget.findMany({
       where: {
         month: currentMonth,
         year: currentYear,
-        campus: campusFilter,
-        grade: gradeFilter,
-        source: sourceFilter,
+        grade: { equals: CAMPUS_SCOPE_GRADE, mode: 'insensitive' },
+        ...(campusFilter ? { campus: campusFilter } : {}),
+        ...(sourceFilter ? { source: sourceFilter } : {}),
       }
     });
+    const kpi = resolveDashboardKpiTarget({ kpiTargets, campus: campusFilter, sourceFilter });
+    const targetLeads = kpi.targetLeads;
+    const targetQL = kpi.targetQualifiedLeads;
+    const targetWL = kpi.targetWl;
+    const targetBudget = kpi.monthlyBudget;
 
-    let targetLeads = 0;
-    let targetQL = 0;
-    let targetWL = 0;
-    let targetBudget = 0;
-
-    kpiTargets.forEach(k => {
-      targetLeads += k.targetLeads;
-      targetQL += k.targetQualifiedLeads;
-      targetWL += k.targetWl;
-      targetBudget += k.monthlyBudget;
-    });
-
-    // Apply default fallbacks for KPIs if none set
-    if (targetBudget === 0) targetBudget = 50000000; // 50M default fallback
-    if (targetLeads === 0) targetLeads = 150;
-
-    const pacing = calculatePacing(totalSpend, targetBudget, daysPassed, daysInMonth);
+    const timePacing = calculatePacing(totalSpend, targetBudget ?? 0, daysPassed, daysInMonth);
+    const hasBudgetTarget = targetBudget !== null && targetBudget > 0;
+    const pacing = {
+      budgetUsedPct: hasBudgetTarget ? timePacing.budgetUsedPct : null,
+      timePassedPct: timePacing.timePassedPct,
+      pacingGap: hasBudgetTarget ? timePacing.pacingGap : null,
+    };
 
     // Calculate run-rate forecasts
     const forecastLeads = calculateForecast(totalLeads, daysPassed, daysInMonth);
-    const forecastQL = calculateForecast(totalQL, daysPassed, daysInMonth);
-    const forecastWL = calculateForecast(totalWL, daysPassed, daysInMonth);
+    const forecastQL = crmValue(crm.status, calculateForecast(totalQL, daysPassed, daysInMonth));
+    const forecastWL = crmValue(crm.status, calculateForecast(totalWL, daysPassed, daysInMonth));
 
     // 5. Build daily trends data (group by date)
     const dailyDataMap = new Map();
@@ -272,12 +288,23 @@ export async function GET(request: Request) {
       summary: {
         spend: totalSpend,
         impressions: totalImpressions,
+        // Cumulative reach: SUM of daily per-ad reach (not deduplicated across days/accounts).
         reach: totalReach,
+        reachIsCumulative: true,
         leads: totalLeads,
-        qualifiedLeads: totalQL,
-        wlLeads: totalWL,
-        enrolledLeads: totalEnrolled,
         ...coreMetrics,
+        // CRM-derived metrics are null unless CRM is CONNECTED (DEW-303).
+        crmStatus: crm.status,
+        crmStatusReason: crm.reason,
+        qualifiedLeads: crmValue(crm.status, totalQL),
+        wlLeads: crmValue(crm.status, totalWL),
+        enrolledLeads: crmValue(crm.status, totalEnrolled),
+        cpql: crmValue(crm.status, coreMetrics.cpql),
+        cpwl: crmValue(crm.status, coreMetrics.cpwl),
+        leadToQlRate: crmValue(crm.status, coreMetrics.leadToQlRate),
+        qlToWlRate: crmValue(crm.status, coreMetrics.qlToWlRate),
+        leadToWlRate: crmValue(crm.status, coreMetrics.leadToWlRate),
+        qlToEnrolledRate: crmValue(crm.status, totalQL > 0 ? (totalEnrolled / totalQL) * 100 : null),
         budgetUsedPct: pacing.budgetUsedPct,
         timePassedPct: pacing.timePassedPct,
         pacingGap: pacing.pacingGap,
@@ -285,6 +312,9 @@ export async function GET(request: Request) {
         targetLeads,
         targetQL,
         targetWL,
+        kpiScope: kpi.scope,
+        leadsAttainmentPct: attainmentPct(totalLeads, targetLeads),
+        qlAttainmentPct: attainmentPct(crmValue(crm.status, totalQL), targetQL),
         forecastLeads,
         forecastQL,
         forecastWL,

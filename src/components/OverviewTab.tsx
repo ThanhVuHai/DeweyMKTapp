@@ -4,17 +4,28 @@ import React from 'react';
 import { AreaChart, Area, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { Activity, Users, DollarSign, Target, Award, ShieldAlert, Sparkles, TrendingUp, AlertTriangle } from 'lucide-react';
 import { formatVND, formatPercent, formatNumber, formatDate, formatVNDFull } from '@/lib/metrics';
+import { crmStatusLabel, type CrmStatus } from '@/lib/crmStatus';
+import { KPI_NOT_SET_LABEL } from '@/lib/kpiScope';
+import { FREQUENCY_TOOLTIP, REACH_FOOTNOTE, REACH_LABEL, REACH_TOOLTIP, shouldShowReachFootnote } from '@/lib/reachCopy';
+import { InfoTip, NAValue } from '@/components/ui/MetricState';
 
 interface OverviewSummary {
   spend: number;
-  targetBudget: number;
+  targetBudget: number | null;
   leads: number;
-  targetLeads: number;
-  cpl: number;
-  qualifiedLeads: number;
-  leadToQlRate: number;
-  pacingGap: number;
-  budgetUsedPct: number;
+  targetLeads: number | null;
+  leadsAttainmentPct: number | null;
+  cpl: number | null;
+  impressions: number;
+  reach: number;
+  frequency: number | null;
+  crmStatus: CrmStatus;
+  qualifiedLeads: number | null;
+  cpql: number | null;
+  leadToQlRate: number | null;
+  qlToEnrolledRate: number | null;
+  pacingGap: number | null;
+  budgetUsedPct: number | null;
   timePassedPct: number;
 }
 
@@ -53,12 +64,14 @@ interface OverviewData {
 
 interface OverviewTabProps {
   filters: {
-    accountId: string;
+    accountIds: string; // comma-separated Meta account IDs; empty = all accounts
     dateFrom: string;
     dateTo: string;
     campus: string;
     grade: string;
     source: string;
+    /** Accounts in scope (selected, or all listed accounts) — drives the Reach footnote. */
+    accountCount?: number;
   };
   triggerRefresh: number;
 }
@@ -74,7 +87,7 @@ export default function OverviewTab({ filters, triggerRefresh }: OverviewTabProp
       setError(null);
       try {
         const queryParams = new URLSearchParams({
-          accountId: filters.accountId,
+          accountIds: filters.accountIds,
           dateFrom: filters.dateFrom,
           dateTo: filters.dateTo,
           campus: filters.campus,
@@ -141,42 +154,83 @@ export default function OverviewTab({ filters, triggerRefresh }: OverviewTabProp
 
   const { summary, dailyTrends, topCampaignsByLeads, worstCampaignsByCpl, topAdsByCtr } = data;
 
-  const cards = [
+  // Same rule as Executive / Funnel: NO_DATA -> "Chưa có dữ liệu CRM", IMPORT_ERROR -> "Lỗi nhập dữ liệu CRM".
+  const crmLabel = crmStatusLabel(summary.crmStatus);
+  const crmTone = summary.crmStatus === 'IMPORT_ERROR' ? 'warning' : 'muted';
+  const showReachFootnote = shouldShowReachFootnote({
+    dateFrom: filters.dateFrom,
+    dateTo: filters.dateTo,
+    accountCount: filters.accountCount ?? 1,
+  });
+
+  const cards: Array<{
+    title: string;
+    value: React.ReactNode;
+    sub: React.ReactNode;
+    icon: typeof DollarSign;
+    color: string;
+    tooltip?: string;
+  }> = [
     {
       title: 'Tổng Chi Tiêu',
       value: formatVNDFull(summary.spend),
-      sub: `${formatVND(summary.targetBudget)} Budget`,
+      sub: summary.targetBudget !== null
+        ? `${formatVND(summary.targetBudget)} Budget`
+        : <NAValue subtext={KPI_NOT_SET_LABEL} valueClassName="text-slate-500 font-medium" />,
       icon: DollarSign,
       color: 'from-pink-500 to-rose-500',
     },
     {
-      title: 'Số Leads thu về',
+      title: 'Meta Leads',
       value: formatNumber(summary.leads),
-      sub: `KPI: ${summary.targetLeads}`,
+      sub: summary.targetLeads !== null
+        ? `KPI: ${formatNumber(summary.targetLeads)} (${formatPercent(summary.leadsAttainmentPct)})`
+        : <NAValue subtext={KPI_NOT_SET_LABEL} valueClassName="text-slate-500 font-medium" />,
       icon: Users,
       color: 'from-emerald-500 to-teal-500',
     },
     {
       title: 'Chi phí mỗi Lead (CPL)',
-      value: formatVNDFull(summary.cpl),
-      sub: 'Mục tiêu: 250k',
+      value: summary.cpl !== null ? formatVNDFull(summary.cpl) : 'N/A',
+      sub: 'Spend / Meta Leads',
       icon: Target,
       color: 'from-violet-500 to-indigo-500',
     },
     {
       title: 'Lead chất lượng (QL)',
-      value: `${summary.qualifiedLeads} QL`,
-      sub: `Tỷ lệ QL: ${formatPercent(summary.leadToQlRate)}`,
+      value: summary.qualifiedLeads !== null
+        ? `${summary.qualifiedLeads} QL`
+        : <NAValue subtext={crmLabel} tone={crmTone} valueClassName="text-2xl lg:text-3xl font-extrabold text-slate-400" />,
+      sub: summary.crmStatus === 'CONNECTED'
+        ? `Lead→QL: ${formatPercent(summary.leadToQlRate)} · CPQL: ${formatVND(summary.cpql)} · QL→Enrolled: ${formatPercent(summary.qlToEnrolledRate)}`
+        : 'CPQL · Lead→QL % · QL→Enrolled %: N/A',
       icon: Award,
       color: 'from-amber-500 to-orange-500',
-    }
+    },
+    {
+      title: REACH_LABEL,
+      value: formatNumber(summary.reach),
+      sub: `${formatNumber(summary.impressions)} impressions`,
+      icon: Activity,
+      color: 'from-sky-500 to-cyan-500',
+      tooltip: REACH_TOOLTIP,
+    },
+    {
+      title: 'Tần suất (Frequency)',
+      value: summary.frequency !== null ? summary.frequency.toFixed(2) : 'N/A',
+      sub: 'Impressions / Reach (Cộng dồn)',
+      icon: TrendingUp,
+      color: 'from-fuchsia-500 to-purple-500',
+      tooltip: FREQUENCY_TOOLTIP,
+    },
   ];
 
   // Benchmark pacing logic
-  const isSpendingTooFast = summary.pacingGap > 10;
-  const isSpendingTooSlow = summary.pacingGap < -10;
-  let pacingStatus = 'Đạt tiến độ';
-  let pacingColor = 'bg-emerald-500';
+  const pacingGap = summary.pacingGap;
+  const isSpendingTooFast = pacingGap !== null && pacingGap > 10;
+  const isSpendingTooSlow = pacingGap !== null && pacingGap < -10;
+  let pacingStatus = pacingGap === null ? KPI_NOT_SET_LABEL : 'Đạt tiến độ';
+  let pacingColor = pacingGap === null ? 'bg-slate-500' : 'bg-emerald-500';
   let pacingTextClass = 'text-emerald-400';
 
   if (isSpendingTooFast) {
@@ -192,7 +246,7 @@ export default function OverviewTab({ filters, triggerRefresh }: OverviewTabProp
   return (
     <div className="space-y-8">
       {/* Metrics Row */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {cards.map((card, idx) => {
           const Icon = card.icon;
           return (
@@ -200,7 +254,10 @@ export default function OverviewTab({ filters, triggerRefresh }: OverviewTabProp
               <div className={`absolute top-0 right-0 w-24 h-24 bg-gradient-to-br ${card.color} opacity-5 blur-2xl group-hover:opacity-15 transition-opacity rounded-full`} />
               <div className="flex justify-between items-start">
                 <div className="space-y-2">
-                  <span className="text-slate-400 text-xs font-semibold uppercase tracking-wider">{card.title}</span>
+                  <span className="text-slate-400 text-xs font-semibold uppercase tracking-wider flex items-center gap-1">
+                    {card.title}
+                    {card.tooltip && <InfoTip text={card.tooltip} />}
+                  </span>
                   <div className="text-2xl lg:text-3xl font-extrabold text-slate-100">{card.value}</div>
                   <span className="text-slate-500 text-xs block font-medium">{card.sub}</span>
                 </div>
@@ -213,6 +270,10 @@ export default function OverviewTab({ filters, triggerRefresh }: OverviewTabProp
         })}
       </div>
 
+      {showReachFootnote && (
+        <p className="-mt-4 text-3xs text-slate-500 italic" data-testid="reach-footnote">* {REACH_FOOTNOTE}</p>
+      )}
+
       {/* Pacing Alert Card */}
       <div className="bg-slate-900/40 border border-slate-800/80 p-6 rounded-3xl shadow-xl backdrop-blur-sm grid grid-cols-1 lg:grid-cols-3 gap-6 items-center">
         <div className="space-y-1">
@@ -224,17 +285,21 @@ export default function OverviewTab({ filters, triggerRefresh }: OverviewTabProp
         </div>
         <div className="lg:col-span-2 space-y-3">
           <div className="flex justify-between text-xs font-bold text-slate-300">
-            <span>Đã tiêu: {formatPercent(summary.budgetUsedPct)} ({formatVND(summary.spend)})</span>
+            <span>Đã tiêu: {summary.budgetUsedPct !== null ? formatPercent(summary.budgetUsedPct) : 'N/A'} ({formatVND(summary.spend)})</span>
             <span>Thời gian: {formatPercent(summary.timePassedPct)}</span>
           </div>
           <div className="h-3 w-full bg-slate-800 rounded-full overflow-hidden relative">
-            <div className={`h-full ${pacingColor} rounded-full`} style={{ width: `${Math.min(100, summary.budgetUsedPct)}%` }} />
+            <div className={`h-full ${pacingColor} rounded-full`} style={{ width: `${Math.min(100, summary.budgetUsedPct ?? 0)}%` }} />
             <div className="absolute top-0 bottom-0 w-1 bg-white" style={{ left: `${summary.timePassedPct}%` }} title="Mốc thời gian trôi qua" />
           </div>
           <div className="flex items-center justify-between text-2xs text-slate-500">
-            <span>KPI Target: {formatVND(summary.targetBudget)}</span>
+            <span>KPI Target: {summary.targetBudget !== null ? formatVND(summary.targetBudget) : `N/A (${KPI_NOT_SET_LABEL})`}</span>
             <span className={`font-semibold ${pacingTextClass}`}>
-              {summary.pacingGap > 0 ? `Chi tiêu nhanh hơn tiến độ +${summary.pacingGap.toFixed(1)}%` : `Chi tiêu chậm hơn tiến độ ${summary.pacingGap.toFixed(1)}%`}
+              {pacingGap === null
+                ? 'Không tính được tiến độ khi chưa đặt ngân sách KPI'
+                : pacingGap > 0
+                  ? `Chi tiêu nhanh hơn tiến độ +${pacingGap.toFixed(1)}%`
+                  : `Chi tiêu chậm hơn tiến độ ${pacingGap.toFixed(1)}%`}
             </span>
           </div>
         </div>

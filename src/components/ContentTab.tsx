@@ -2,10 +2,13 @@
 
 import React from 'react';
 import { Award, Zap, Compass, PlayCircle, Library, Sparkles, MessageSquare, CheckCircle, ShieldAlert } from 'lucide-react';
-import { formatVND, formatPercent } from '@/lib/metrics';
+import { formatVND, formatPercent, formatNumber } from '@/lib/metrics';
+import { FREQUENCY_TOOLTIP, REACH_LABEL, REACH_TOOLTIP } from '@/lib/reachCopy';
+import { InfoTip } from '@/components/ui/MetricState';
 
 interface ContentTabProps {
   filters: {
+    accountIds?: string; // comma-separated Meta account IDs; empty = all accounts
     dateFrom: string;
     dateTo: string;
   };
@@ -21,6 +24,10 @@ interface ContentPerformanceItem {
   leads: number;
   ql: number;
   cpql: number;
+  /** Cumulative reach (sum of daily per-ad reach). */
+  reach: number;
+  impressions: number;
+  frequency: number | null;
   leadToQlRate: number;
   status: string;
 }
@@ -66,6 +73,7 @@ export default function ContentTab({ filters, triggerRefresh, onRefresh }: Conte
           dateFrom: filters.dateFrom,
           dateTo: filters.dateTo,
         });
+        if (filters.accountIds) queryParams.set('accountIds', filters.accountIds);
 
         const res = await fetch(`/api/dashboard/content-performance?${queryParams.toString()}`);
         const result = (await res.json()) as ContentPerformanceResponse;
@@ -226,6 +234,12 @@ export default function ContentTab({ filters, triggerRefresh, onRefresh }: Conte
                   <th className="py-4.5 px-6 font-semibold">Tên thuộc tính</th>
                   <th className="py-4.5 px-6 font-semibold text-right">Chi tiêu</th>
                   <th className="py-4.5 px-6 font-semibold text-right">CTR</th>
+                  <th className="py-4.5 px-6 font-semibold text-right">
+                    <span className="inline-flex items-center gap-1">{REACH_LABEL}<InfoTip text={REACH_TOOLTIP} /></span>
+                  </th>
+                  <th className="py-4.5 px-6 font-semibold text-right">
+                    <span className="inline-flex items-center gap-1">Tần suất<InfoTip text={FREQUENCY_TOOLTIP} /></span>
+                  </th>
                   <th className="py-4.5 px-6 font-semibold text-right">CPL</th>
                   <th className="py-4.5 px-6 font-semibold text-right">Leads</th>
                   <th className="py-4.5 px-6 font-semibold text-right">QL</th>
@@ -240,6 +254,8 @@ export default function ContentTab({ filters, triggerRefresh, onRefresh }: Conte
                     <td className="py-4 px-6 font-bold text-slate-200">{item.name}</td>
                     <td className="py-4 px-6 text-right font-medium">{formatVND(item.spend)}</td>
                     <td className="py-4 px-6 text-right font-semibold text-indigo-400">{formatPercent(item.ctr)}</td>
+                    <td className="py-4 px-6 text-right">{formatNumber(item.reach)}</td>
+                    <td className="py-4 px-6 text-right">{item.frequency !== null ? item.frequency.toFixed(2) : 'N/A'}</td>
                     <td className="py-4 px-6 text-right text-rose-400 font-extrabold">{formatVND(item.cpl)}</td>
                     <td className="py-4 px-6 text-right text-slate-100">{item.leads}</td>
                     <td className="py-4 px-6 text-right">{item.ql}</td>

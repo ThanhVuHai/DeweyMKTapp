@@ -1,7 +1,9 @@
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import { encrypt } from '@/lib/crypto';
-import { cookies } from 'next/headers';
+import { encrypt, maskToken } from '@/lib/crypto';
+import { verifyAuth } from '@/lib/auth';
+import { MetaApiService, MetaApiError, isMockToken } from '@/lib/meta';
+import { recordUserAction } from '@/lib/audit';
 import type { Prisma } from '@prisma/client';
 
 // PATCH: Update connection details
@@ -10,6 +12,14 @@ export async function PATCH(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
+    const auth = await verifyAuth(request);
+    if (!auth.authenticated) {
+      return NextResponse.json(
+        { error: 'Chưa đăng nhập. Vui lòng đăng nhập lại.' },
+        { status: 401 }
+      );
+    }
+
     const { id } = await params;
     const body = await request.json();
     const {
@@ -38,8 +48,23 @@ export async function PATCH(
     if (syncFrequency) updateData.syncFrequency = syncFrequency;
 
     if (accessToken) {
+      // 1. Immediately validate replacement token against Meta Graph API
+      const versionToTest = graphApiVersion || existingConnection.graphApiVersion || 'v25.0';
+      const tokenInfo = await MetaApiService.getTokenPermissions({
+        accessToken,
+        graphApiVersion: versionToTest,
+      });
+
+      if (!tokenInfo.valid) {
+        return NextResponse.json(
+          { error: 'Token không hợp lệ hoặc đã hết hạn.' },
+          { status: 400 }
+        );
+      }
+
       updateData.encryptedAccessToken = encrypt(accessToken);
-      updateData.status = 'disconnected'; // reset status to verify new token
+      updateData.status = 'connected';
+      updateData.lastTestedAt = new Date();
     }
 
     if (appSecret) {
@@ -54,30 +79,55 @@ export async function PATCH(
     });
 
     // Write audit log
-    let userId: string | null = null;
-    try {
-      const cookieStore = await cookies();
-      const sessionCookie = cookieStore.get('session');
-      if (sessionCookie && sessionCookie.value) {
-        const parsed = JSON.parse(sessionCookie.value) as { id?: string };
-        userId = parsed.id || null;
-      }
-    } catch {
-      // Session cookie optional
-    }
-
-    await prisma.auditLog.create({
-      data: {
-        userId,
-        action: 'UPDATE_CONNECTION',
-        entityType: 'META_CONNECTION',
-        entityId: id,
-        afterJson: JSON.stringify({ connectionName, graphApiVersion, syncFrequency }),
+    const actorEmail = auth.user?.email || 'admin';
+    const userId = auth.user?.id && auth.user.id !== 'admin' ? auth.user.id : null;
+    await recordUserAction({
+      userId,
+      actorEmail,
+      action: accessToken ? 'REPLACE_TOKEN_AND_UPDATE_CONNECTION' : 'UPDATE_CONNECTION',
+      entityType: 'MetaConnection',
+      entityId: id,
+      before: {
+        connectionName: existingConnection.connectionName,
+        graphApiVersion: existingConnection.graphApiVersion,
+        syncFrequency: existingConnection.syncFrequency,
+      },
+      after: {
+        connectionName: updated.connectionName,
+        graphApiVersion: updated.graphApiVersion,
+        syncFrequency: updated.syncFrequency,
+        tokenUpdated: !!accessToken,
       },
     });
 
-    return NextResponse.json({ success: true, connection: updated });
+    const decrypted = MetaApiService.getDecryptedToken(updated);
+    const isMock = isMockToken(decrypted);
+
+    return NextResponse.json({
+      success: true,
+      message: isMock
+        ? 'Đã cập nhật Token Demo thành công.'
+        : 'Đã cập nhật Token Meta Graph API thật thành công!',
+      dataMode: isMock ? 'MOCK' : 'LIVE',
+      connection: {
+        ...updated,
+        encryptedAccessToken: maskToken(updated.encryptedAccessToken),
+        encryptedAppSecret: updated.encryptedAppSecret ? '********' : null,
+      },
+    });
   } catch (error: unknown) {
+    if (error instanceof MetaApiError) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: error.userMessage || error.message,
+          code: error.code,
+          category: error.category,
+          technicalDetails: error.technicalDetails,
+        },
+        { status: 400 }
+      );
+    }
     console.error('Update connection failed:', error);
     const message = error instanceof Error ? error.message : 'Unknown error';
     return NextResponse.json({ error: message }, { status: 500 });
@@ -90,6 +140,14 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
+    const auth = await verifyAuth(request);
+    if (!auth.authenticated) {
+      return NextResponse.json(
+        { error: 'Chưa đăng nhập. Vui lòng đăng nhập lại.' },
+        { status: 401 }
+      );
+    }
+
     const { id } = await params;
 
     const existingConnection = await prisma.metaConnection.findUnique({
@@ -105,26 +163,15 @@ export async function DELETE(
     });
 
     // Write audit log
-    let userId: string | null = null;
-    try {
-      const cookieStore = await cookies();
-      const sessionCookie = cookieStore.get('session');
-      if (sessionCookie && sessionCookie.value) {
-        const parsed = JSON.parse(sessionCookie.value) as { id?: string };
-        userId = parsed.id || null;
-      }
-    } catch {
-      // Session cookie optional
-    }
-
-    await prisma.auditLog.create({
-      data: {
-        userId,
-        action: 'DELETE_CONNECTION',
-        entityType: 'META_CONNECTION',
-        entityId: id,
-        beforeJson: JSON.stringify({ name: existingConnection.connectionName }),
-      },
+    const actorEmail = auth.user?.email || 'admin';
+    const userId = auth.user?.id && auth.user.id !== 'admin' ? auth.user.id : null;
+    await recordUserAction({
+      userId,
+      actorEmail,
+      action: 'DELETE_CONNECTION',
+      entityType: 'MetaConnection',
+      entityId: id,
+      before: { name: existingConnection.connectionName },
     });
 
     return NextResponse.json({ success: true, message: 'Connection removed successfully' });

@@ -1,13 +1,22 @@
 'use client';
 
 import React from 'react';
+import { formatGradeLabel, KPI_NOT_SET_LABEL } from '@/lib/kpiScope';
 import { Target, Check, X, ShieldAlert, Sparkles } from 'lucide-react';
-import { formatVND, formatPercent, formatVNDFull } from '@/lib/metrics';
+import { formatVND, formatPercent, formatVNDFull, formatNumber } from '@/lib/metrics';
+import { crmStatusLabel, type CrmStatus } from '@/lib/crmStatus';
+import { FREQUENCY_TOOLTIP, REACH_FOOTNOTE, REACH_LABEL, REACH_TOOLTIP, shouldShowReachFootnote } from '@/lib/reachCopy';
+import { InfoTip, NAValue } from '@/components/ui/MetricState';
 
 interface ExecutiveTabProps {
   filters: {
+    accountIds?: string; // comma-separated Meta account IDs; empty = all accounts
     dateFrom: string;
     dateTo: string;
+    campus?: string;
+    source?: string;
+    /** Accounts in scope — drives the Reach footnote. Grade is locked to 'ALL' (DEW-304). */
+    accountCount?: number;
   };
   currentRole: string; // admin, manager, ads_specialist, content, viewer
   triggerRefresh: number;
@@ -19,10 +28,10 @@ interface CampusGradeItem {
   grade: string;
   spend: number;
   leads: number;
-  cpl: number;
-  ql: number;
-  cpql: number;
-  kpiProgressPct: number;
+  cpl: number | null;
+  ql: number | null;
+  cpql: number | null;
+  kpiProgressPct: number | null;
   status: string;
 }
 
@@ -30,11 +39,11 @@ interface SourceBreakdownItem {
   source: string;
   spend: number;
   leads: number;
-  cpl: number;
-  ql: number;
-  cpql: number;
-  leadToQlRate: number;
-  qlToWlRate: number;
+  cpl: number | null;
+  ql: number | null;
+  cpql: number | null;
+  leadToQlRate: number | null;
+  qlToWlRate: number | null;
 }
 
 interface ManagementActionItem {
@@ -47,20 +56,27 @@ interface ManagementActionItem {
 }
 
 interface ExecutiveData {
+  crmStatus: CrmStatus;
   kpiProgress: {
-    targetLeads: number;
+    targetLeads: number | null;
     actualLeads: number;
-    achievedLeadsPct: number;
+    achievedLeadsPct: number | null;
     forecastLeads: number;
-    gapToTarget: number;
-    requiredDailyLeads: number;
-    targetQL: number;
-    actualQL: number;
-    targetWL: number;
-    actualWL: number;
-    totalBudget: number;
+    gapToTarget: number | null;
+    requiredDailyLeads: number | null;
+    targetQL: number | null;
+    actualQL: number | null;
+    qlAttainmentPct: number | null;
+    targetWL: number | null;
+    actualWL: number | null;
+    wlAttainmentPct: number | null;
+    totalBudget: number | null;
     spend: number;
-    budgetRemaining: number;
+    budgetUsedPct: number | null;
+    budgetRemaining: number | null;
+    impressions: number;
+    reach: number;
+    frequency: number | null;
   };
   campusGradePerformance: CampusGradeItem[];
   sourceBreakdown: SourceBreakdownItem[];
@@ -82,6 +98,9 @@ export default function ExecutiveTab({ filters, currentRole, triggerRefresh, onR
           dateFrom: filters.dateFrom,
           dateTo: filters.dateTo,
         });
+        if (filters.accountIds) queryParams.set('accountIds', filters.accountIds);
+        if (filters.campus) queryParams.set('campus', filters.campus);
+        if (filters.source) queryParams.set('source', filters.source);
 
         const res = await fetch(`/api/dashboard/executive?${queryParams.toString()}`);
         const result = (await res.json()) as ExecutiveData & { error?: string };
@@ -155,7 +174,14 @@ export default function ExecutiveTab({ filters, currentRole, triggerRefresh, onR
     return null;
   }
 
-  const { kpiProgress, campusGradePerformance, sourceBreakdown, managementActions } = data;
+  const { kpiProgress, campusGradePerformance, sourceBreakdown, managementActions, crmStatus } = data;
+  const crmLabel = crmStatusLabel(crmStatus);
+  const crmTone = crmStatus === 'IMPORT_ERROR' ? 'warning' : 'muted';
+  const showReachFootnote = shouldShowReachFootnote({
+    dateFrom: filters.dateFrom,
+    dateTo: filters.dateTo,
+    accountCount: filters.accountCount ?? 1,
+  });
 
   const getStatusBadgeClass = (status: string) => {
     switch (status) {
@@ -175,55 +201,67 @@ export default function ExecutiveTab({ filters, currentRole, triggerRefresh, onR
           <Target className="w-5 h-5 text-indigo-400 mr-2" /> Tiến độ mục tiêu chiến dịch (KPI Progress)
         </h3>
         
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          <ProgressCard
+            title="Meta Leads / KPI"
+            actual={formatNumber(kpiProgress.actualLeads)}
+            target={kpiProgress.targetLeads}
+            pct={kpiProgress.achievedLeadsPct}
+            barClass="bg-indigo-500"
+            pctClass="text-indigo-400"
+            footer={kpiProgress.targetLeads !== null
+              ? `Dự báo cuối tháng: ${kpiProgress.forecastLeads} leads (${kpiProgress.forecastLeads >= kpiProgress.targetLeads ? 'Đạt' : 'Thiếu'}) · Cần ${(kpiProgress.requiredDailyLeads ?? 0).toFixed(1)} leads/ngày`
+              : `Dự báo cuối tháng: ${kpiProgress.forecastLeads} leads`}
+          />
+          <ProgressCard
+            title="Leads Chất Lượng (QL)"
+            actual={kpiProgress.actualQL !== null ? formatNumber(kpiProgress.actualQL) : null}
+            crmStatus={crmStatus}
+            target={kpiProgress.targetQL}
+            pct={kpiProgress.qlAttainmentPct}
+            barClass="bg-emerald-500"
+            pctClass="text-emerald-400"
+            footer={kpiProgress.gapToTarget !== null ? `Còn thiếu: ${kpiProgress.gapToTarget} Meta leads so với KPI` : undefined}
+          />
+          <ProgressCard
+            title="Đăng ký tham quan (WL)"
+            actual={kpiProgress.actualWL !== null ? formatNumber(kpiProgress.actualWL) : null}
+            crmStatus={crmStatus}
+            target={kpiProgress.targetWL}
+            pct={kpiProgress.wlAttainmentPct}
+            barClass="bg-amber-500"
+            pctClass="text-amber-400"
+          />
+          <ProgressCard
+            title="Ngân sách sử dụng"
+            actual={formatVND(kpiProgress.spend)}
+            target={kpiProgress.totalBudget}
+            formatTarget={formatVND}
+            pct={kpiProgress.budgetUsedPct}
+            barClass="bg-rose-500"
+            pctClass="text-rose-400"
+            footer={kpiProgress.budgetRemaining !== null ? `Còn lại: ${formatVNDFull(kpiProgress.budgetRemaining)}` : undefined}
+          />
           <div className="bg-slate-950/40 p-5 rounded-2xl border border-slate-800/60 space-y-1">
-            <span className="text-slate-400 text-xs font-semibold block uppercase">Leads Target</span>
-            <div className="flex justify-between items-baseline">
-              <span className="text-2xl font-black text-slate-100">{kpiProgress.actualLeads} / {kpiProgress.targetLeads}</span>
-              <span className="text-xs text-indigo-400 font-extrabold">{formatPercent(kpiProgress.achievedLeadsPct)}</span>
-            </div>
-            <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden mt-2">
-              <div className="h-full bg-indigo-500" style={{ width: `${Math.min(100, kpiProgress.achievedLeadsPct)}%` }} />
-            </div>
-            <span className="text-3xs text-slate-500 block pt-1">Dự báo cuối tháng: {kpiProgress.forecastLeads} leads ({kpiProgress.forecastLeads >= kpiProgress.targetLeads ? 'Đạt' : 'Thiếu'})</span>
+            <span className="text-slate-400 text-xs font-semibold uppercase flex items-center gap-1">
+              {REACH_LABEL} <InfoTip text={REACH_TOOLTIP} />
+            </span>
+            <span className="text-2xl font-black text-slate-100 block">{formatNumber(kpiProgress.reach)}</span>
+            <span className="text-3xs text-slate-500 block pt-1">{formatNumber(kpiProgress.impressions)} impressions</span>
           </div>
-
           <div className="bg-slate-950/40 p-5 rounded-2xl border border-slate-800/60 space-y-1">
-            <span className="text-slate-400 text-xs font-semibold block uppercase">Leads Chất Lượng (QL)</span>
-            <div className="flex justify-between items-baseline">
-              <span className="text-2xl font-black text-slate-100">{kpiProgress.actualQL} / {kpiProgress.targetQL}</span>
-              <span className="text-xs text-emerald-400 font-extrabold">{formatPercent((kpiProgress.actualQL / (kpiProgress.targetQL || 1)) * 100)}</span>
-            </div>
-            <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden mt-2">
-              <div className="h-full bg-emerald-500" style={{ width: `${Math.min(100, (kpiProgress.actualQL / (kpiProgress.targetQL || 1)) * 100)}%` }} />
-            </div>
-            <span className="text-3xs text-slate-500 block pt-1">Required Daily: {kpiProgress.requiredDailyLeads.toFixed(1)} leads / ngày</span>
-          </div>
-
-          <div className="bg-slate-950/40 p-5 rounded-2xl border border-slate-800/60 space-y-1">
-            <span className="text-slate-400 text-xs font-semibold block uppercase">Đăng ký tham quan (WL)</span>
-            <div className="flex justify-between items-baseline">
-              <span className="text-2xl font-black text-slate-100">{kpiProgress.actualWL} / {kpiProgress.targetWL}</span>
-              <span className="text-xs text-amber-400 font-extrabold">{formatPercent((kpiProgress.actualWL / (kpiProgress.targetWL || 1)) * 100)}</span>
-            </div>
-            <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden mt-2">
-              <div className="h-full bg-amber-500" style={{ width: `${Math.min(100, (kpiProgress.actualWL / (kpiProgress.targetWL || 1)) * 100)}%` }} />
-            </div>
-            <span className="text-3xs text-slate-500 block pt-1">Còn thiếu: {kpiProgress.gapToTarget} leads</span>
-          </div>
-
-          <div className="bg-slate-950/40 p-5 rounded-2xl border border-slate-800/60 space-y-1">
-            <span className="text-slate-400 text-xs font-semibold block uppercase">Ngân sách sử dụng</span>
-            <div className="flex justify-between items-baseline">
-              <span className="text-xl font-black text-slate-100">{formatVND(kpiProgress.spend)} / {formatVND(kpiProgress.totalBudget)}</span>
-              <span className="text-xs text-rose-400 font-extrabold">{formatPercent((kpiProgress.spend / kpiProgress.totalBudget) * 100)}</span>
-            </div>
-            <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden mt-2">
-              <div className="h-full bg-rose-500" style={{ width: `${Math.min(100, (kpiProgress.spend / kpiProgress.totalBudget) * 100)}%` }} />
-            </div>
-            <span className="text-3xs text-slate-500 block pt-1">Còn lại: {formatVNDFull(kpiProgress.budgetRemaining)}</span>
+            <span className="text-slate-400 text-xs font-semibold uppercase flex items-center gap-1">
+              Tần suất (Frequency) <InfoTip text={FREQUENCY_TOOLTIP} />
+            </span>
+            <span className="text-2xl font-black text-slate-100 block">
+              {kpiProgress.frequency !== null ? kpiProgress.frequency.toFixed(2) : 'N/A'}
+            </span>
+            <span className="text-3xs text-slate-500 block pt-1">Impressions / Reach (Cộng dồn)</span>
           </div>
         </div>
+        {showReachFootnote && (
+          <p className="mt-4 text-3xs text-slate-500 italic" data-testid="reach-footnote">* {REACH_FOOTNOTE}</p>
+        )}
       </div>
 
       {/* 2. Campus & Grade Breakdown */}
@@ -252,14 +290,20 @@ export default function ExecutiveTab({ filters, currentRole, triggerRefresh, onR
                 {campusGradePerformance.map((row: CampusGradeItem, idx: number) => (
                   <tr key={idx} className="hover:bg-slate-800/10">
                     <td className="py-3 font-bold text-slate-200">{row.campus}</td>
-                    <td className="py-3">{row.grade}</td>
+                    <td className="py-3">{formatGradeLabel(row.grade)}</td>
                     <td className="py-3 text-right font-medium">{formatVND(row.spend)}</td>
                     <td className="py-3 text-right">{row.leads}</td>
                     <td className="py-3 text-right text-indigo-400 font-bold">{formatVND(row.cpl)}</td>
                     <td className="py-3 text-right">
-                      {row.ql} <span className="text-3xs text-slate-500 block">{formatVND(row.cpql)}</span>
+                      {row.ql !== null ? (
+                        <>{row.ql} <span className="text-3xs text-slate-500 block">{formatVND(row.cpql)}</span></>
+                      ) : (
+                        <NAValue subtext={crmLabel} tone={crmTone} className="items-end" />
+                      )}
                     </td>
-                    <td className="py-3 text-right text-emerald-400 font-bold">{row.kpiProgressPct.toFixed(0)}%</td>
+                    <td className="py-3 text-right text-emerald-400 font-bold">
+                      {row.kpiProgressPct !== null ? `${row.kpiProgressPct.toFixed(0)}%` : <NAValue subtext={KPI_NOT_SET_LABEL} className="items-end" />}
+                    </td>
                     <td className="py-3 text-center">
                       <span className={`inline-block px-2 py-0.5 text-3xs font-bold rounded-full border ${getStatusBadgeClass(row.status)}`}>
                         {row.status}
@@ -293,12 +337,16 @@ export default function ExecutiveTab({ filters, currentRole, triggerRefresh, onR
                   </div>
                   <div>
                     <span className="text-slate-500 text-3xs block">QL / CPQL</span>
-                    <span className="font-extrabold text-slate-300">{src.ql} <span className="text-slate-500 font-medium">({formatVND(src.cpql)})</span></span>
+                    {src.ql !== null ? (
+                      <span className="font-extrabold text-slate-300">{src.ql} <span className="text-slate-500 font-medium">({formatVND(src.cpql)})</span></span>
+                    ) : (
+                      <NAValue subtext={crmLabel} tone={crmTone} />
+                    )}
                   </div>
                 </div>
                 <div className="flex justify-between text-3xs text-slate-500 border-t border-slate-800/40 pt-2">
-                  <span>Lead → QL: <span className="font-bold text-emerald-400">{formatPercent(src.leadToQlRate)}</span></span>
-                  <span>QL → WL: <span className="font-bold text-amber-400">{formatPercent(src.qlToWlRate)}</span></span>
+                  <span>Lead → QL: <span className="font-bold text-emerald-400">{src.leadToQlRate !== null ? formatPercent(src.leadToQlRate) : 'N/A'}</span></span>
+                  <span>QL → WL: <span className="font-bold text-amber-400">{src.qlToWlRate !== null ? formatPercent(src.qlToWlRate) : 'N/A'}</span></span>
                 </div>
               </div>
             ))}
@@ -363,6 +411,55 @@ export default function ExecutiveTab({ filters, currentRole, triggerRefresh, onR
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+/** KPI progress card: actual / target with attainment; N/A states for missing CRM data or KPI. */
+function ProgressCard({
+  title,
+  actual,
+  target,
+  pct,
+  barClass,
+  pctClass,
+  footer,
+  crmStatus,
+  formatTarget = formatNumber,
+}: {
+  title: string;
+  /** null when the metric is CRM-derived and CRM is not CONNECTED. */
+  actual: string | null;
+  target: number | null;
+  pct: number | null;
+  barClass: string;
+  pctClass: string;
+  footer?: string;
+  crmStatus?: CrmStatus;
+  formatTarget?: (v: number) => string;
+}) {
+  const crmLabel = crmStatusLabel(crmStatus);
+  return (
+    <div className="bg-slate-950/40 p-5 rounded-2xl border border-slate-800/60 space-y-1">
+      <span className="text-slate-400 text-xs font-semibold block uppercase">{title}</span>
+      <div className="flex justify-between items-baseline gap-2">
+        <span className="text-2xl font-black text-slate-100 flex items-baseline gap-1">
+          {actual !== null ? actual : (
+            <NAValue subtext={crmLabel} tone={crmStatus === 'IMPORT_ERROR' ? 'warning' : 'muted'} valueClassName="text-2xl font-black text-slate-400" />
+          )}
+          <span className="text-slate-500 text-lg">/</span>
+          {target !== null ? (
+            <span>{formatTarget(target)}</span>
+          ) : (
+            <NAValue subtext={KPI_NOT_SET_LABEL} valueClassName="text-lg font-black text-slate-500" />
+          )}
+        </span>
+        <span className={`text-xs font-extrabold ${pctClass}`}>{pct !== null ? formatPercent(pct) : 'N/A'}</span>
+      </div>
+      <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden mt-2">
+        <div className={`h-full ${barClass}`} style={{ width: `${Math.min(100, pct ?? 0)}%` }} />
+      </div>
+      {footer && <span className="text-3xs text-slate-500 block pt-1">{footer}</span>}
     </div>
   );
 }

@@ -90,6 +90,7 @@ model AdSet {
   adsetId          String         @unique
   adsetName        String
   optimizationGoal String?
+  destinationType  String?        // Meta destination_type (MESSENGER, ON_AD, WEBSITE, ...) — channel classification
   billingEvent     String?
   bidStrategy      String?
   dailyBudget      Float?
@@ -207,6 +208,7 @@ model ContentMapping {
   creator         String?
   contentStatus   String         @default("testing") // testing, win, fail, scale, archived
   note            String?
+  isManual        Boolean        @default(false) // true = user override; V1 auto-classification never overwrites it
   createdAt       DateTime       @default(now())
   updatedAt       DateTime       @updatedAt
 }
@@ -290,4 +292,86 @@ model AuditLog {
   beforeJson  String?
   afterJson   String?
   createdAt   DateTime @default(now())
+
+  @@index([createdAt])
 }
+
+enum LogLevel {
+  INFO
+  WARN
+  ERROR
+  DEBUG
+  CRITICAL
+}
+
+enum LogModule {
+  SYSTEM
+  META_API
+  META_CONNECTION
+  SYNC_ENGINE
+  DATABASE
+  USER_ACTION
+}
+
+model SyncLog {
+  id                String     @id @default(uuid())
+  severity          LogLevel   @default(INFO)
+  module            LogModule  @default(SYSTEM)
+  eventType         String
+  message           String
+  actor             String?
+  environment       String?
+  commitSha         String?
+  adAccountId       String?
+  reportingDateFrom DateTime?
+  reportingDateTo   DateTime?
+  syncJobId         String?
+  correlationId     String?
+  stage             String?
+  durationMs        Int?
+  recordCount       Int?
+  retryAttempt      Int?
+  httpStatus        Int?
+  metaErrorCode     Int?
+  metaErrorSubcode  Int?
+  metaIsTransient   Boolean?
+  metaFbtraceId     String?
+  metaErrorMessage  String?
+  sanitizedMeta     Json?
+  createdAt         DateTime   @default(now())
+
+  @@index([createdAt])
+  @@index([syncJobId])
+  @@index([correlationId])
+  @@index([adAccountId, createdAt])
+  @@index([severity, module])
+}
+
+model SyncCheckpoint {
+  id             String    @id @default(uuid())
+  adAccountId    String
+  syncJobId      String
+  reportingDate  String    // YYYY-MM-DD
+  status         String    @default("PENDING") // PENDING, RUNNING, SUCCESS, FAILED, UNPROCESSED
+  attemptCount   Int       @default(0)
+  completedAt    DateTime?
+  recordCount    Int       @default(0)
+  spend          Float     @default(0)
+  impressions    Int       @default(0)
+  clicks         Int       @default(0)
+  isEmptyDay     Boolean   @default(false)
+  lastError      String?
+  retryEligible  Boolean   @default(true)
+  nextEligibleAt DateTime?
+  metadataJson   String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@unique([adAccountId, reportingDate])
+  @@index([syncJobId])
+  @@index([status])
+  @@index([adAccountId, status])
+  @@index([retryEligible, nextEligibleAt])
+}
+
+
