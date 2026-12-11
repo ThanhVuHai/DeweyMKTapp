@@ -134,6 +134,29 @@ export default function DashboardPage() {
   const [syncParentJobId, setSyncParentJobId] = React.useState<string | undefined>(undefined);
   const [syncResultData, setSyncResultData] = React.useState<SyncResultData | null>(null);
   const [syncError, setSyncError] = React.useState<string | null>(null);
+  // Which button started the running sync (main modal button vs. orange "resume remaining dates").
+  const [syncTrigger, setSyncTrigger] = React.useState<'main' | 'resume'>('main');
+  const [elapsedSeconds, setElapsedSeconds] = React.useState(0);
+
+  // Elapsed timer for the sync modal buttons. Derived from Date.now() - startedAt on every tick,
+  // so it stays accurate even when the browser throttles timers in a background tab.
+  React.useEffect(() => {
+    if (!syncing || !showSyncModal) return;
+    const startedAt = Date.now();
+    const id = window.setInterval(() => {
+      setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => {
+      window.clearInterval(id);
+      setElapsedSeconds(0); // sync finished / failed, or the modal was closed
+    };
+  }, [syncing, showSyncModal]);
+
+  const elapsedLabel = (
+    <span className="tabular-nums">
+      {String(Math.floor(elapsedSeconds / 60)).padStart(2, '0')}:{String(elapsedSeconds % 60).padStart(2, '0')}
+    </span>
+  );
 
   const handleOpenSyncModal = () => {
     setShowSyncModal(true);
@@ -884,14 +907,30 @@ export default function DashboardPage() {
               <div className="flex justify-end pt-2">
                 <button
                   type="button"
-                  onClick={handleExecuteSyncNow}
+                  onClick={() => {
+                    setSyncTrigger('main');
+                    handleExecuteSyncNow();
+                  }}
                   disabled={syncing}
                   className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center space-x-2 shadow-lg"
                 >
                   <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin' : ''}`} />
-                  <span>{syncing ? 'Đang thực hiện đồng bộ vào Neon...' : syncMode === 'resume' ? 'Bắt đầu Đồng bộ / Tiếp tục (Resume)' : 'Bắt đầu Làm mới (Full Refresh)'}</span>
+                  <span>{syncing ? <>Đang thực hiện đồng bộ vào Neon... ({elapsedLabel})</> : syncMode === 'resume' ? 'Bắt đầu Đồng bộ / Tiếp tục (Resume)' : 'Bắt đầu Làm mới (Full Refresh)'}</span>
                 </button>
               </div>
+
+              {/* Orange resume button while "resume remaining dates" is running
+                  (the sync result that holds the original button is cleared at sync start). */}
+              {syncing && syncTrigger === 'resume' && (
+                <button
+                  type="button"
+                  disabled={syncing}
+                  className="w-full py-2 px-3 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white font-bold rounded-xl text-xs flex items-center justify-center space-x-2 transition-all shadow-md"
+                >
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  <span>Đang đồng bộ nốt các ngày còn lại... ({elapsedLabel})</span>
+                </button>
+              )}
 
               {/* Error Message */}
               {syncError && (
@@ -949,13 +988,18 @@ export default function DashboardPage() {
                       onClick={() => {
                         setSyncParentJobId(syncResultData.jobId);
                         setSyncMode('resume');
+                        setSyncTrigger('resume');
                         handleExecuteSyncNow();
                       }}
                       disabled={syncing}
                       className="w-full py-2 px-3 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white font-bold rounded-xl text-xs flex items-center justify-center space-x-2 transition-all shadow-md"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-                      <span>Tiếp tục đồng bộ các ngày còn lại (Resume Remaining Dates)</span>
+                      <span>
+                        {syncing && syncTrigger === 'resume'
+                          ? <>Đang đồng bộ nốt các ngày còn lại... ({elapsedLabel})</>
+                          : 'Tiếp tục đồng bộ các ngày còn lại (Resume Remaining Dates)'}
+                      </span>
                     </button>
                   )}
 
